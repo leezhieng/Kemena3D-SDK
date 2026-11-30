@@ -19,6 +19,8 @@
 
 namespace kemena
 {
+    class kWorld;
+
     /**
      * @brief Registers all host types and functions on @p manager's engine.
      *
@@ -45,6 +47,38 @@ namespace kemena
      * @param manager The script manager that should back the host API now.
      */
     KEMENA3D_API void setActiveScriptContext(kScriptManager *manager);
+
+    /**
+     * @brief Routes the cinematic playback API at @p world.
+     *
+     * The global cinematic functions (playCinematic/pauseCinematic/...) pose the
+     * scene objects of the world whose scripts are currently running, matched
+     * by object UUID. kWorld calls this alongside setActiveScriptContext() at
+     * the top of each script-dispatch pass so a preview world cannot steal the
+     * running game's cinematic target.
+     *
+     * @param world World whose scene objects receive cinematic transforms.
+     */
+    KEMENA3D_API void setActiveScriptWorld(kWorld *world);
+
+    /**
+     * @brief Advances the active cinematic by @p deltaTime and poses the scene.
+     *
+     * No-op when no cinematic is playing or it is paused. Called by
+     * kWorld::updateScripts() after script dispatch so a cinematic started this
+     * frame is applied immediately.
+     *
+     * @param deltaTime Seconds since the previous frame.
+     */
+    KEMENA3D_API void updateCinematicPlayback(float deltaTime);
+
+    /**
+     * @brief Stops the active cinematic (if any) and rewinds it to time 0.
+     *
+     * Called by kWorld::stopScripts() so ending play does not leave a cinematic
+     * running in the shared process-wide player.
+     */
+    KEMENA3D_API void resetCinematicPlayback();
 }
 
 #endif // KSCRIPTBINDINGS_H

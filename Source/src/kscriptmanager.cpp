@@ -384,8 +384,13 @@ namespace kemena
             // storage slot holds a single pointer we can overwrite directly.
             *(void **)addr = value.handle;
         }
-        // "string" globals are left untouched (scriptstdstring objects need the
-        // engine factory to assign; out of scope for these bindings).
+        else if (value.typeName == "string" || value.typeName == "cinematic")
+        {
+            // scriptstdstring registers "string" as a value type whose storage
+            // is a std::string, so the global slot can be assigned directly.
+            // A cinematic variable is a string asset path, hence the same path.
+            *(kString *)addr = value.str;
+        }
     }
 
     // -----------------------------------------------------------------------

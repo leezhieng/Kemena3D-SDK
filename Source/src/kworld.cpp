@@ -294,6 +294,8 @@ namespace kemena
         // Reclaim the global host-API context: a secondary world (e.g. an editor
         // material/mesh preview) may have repointed getSelf() at its own manager.
         setActiveScriptContext(scriptManager);
+        // Cinematic playback poses scene objects of the world that is running.
+        setActiveScriptWorld(this);
 
         std::vector<kObject *> objects = collectAllObjects();
 
@@ -337,6 +339,9 @@ namespace kemena
                     gv.vec[0]   = binding.valueFloat[0];
                     gv.vec[1]   = binding.valueFloat[1];
                     gv.vec[2]   = binding.valueFloat[2];
+                    // "string" values and cinematic asset paths are stored as
+                    // text, not in the numeric slots above.
+                    gv.str      = binding.valueStr;
 
                     if (binding.typeName == "kObject@")
                     {
@@ -391,6 +396,7 @@ namespace kemena
 
         // Reclaim the host-API context so OnDestroy()'s getSelf() resolves here.
         setActiveScriptContext(scriptManager);
+        setActiveScriptWorld(this);
 
         for (kObject *obj : collectAllObjects())
         {
@@ -406,6 +412,9 @@ namespace kemena
 
         scriptManager->destroyAllInstances();
         scriptManager->setActiveObject(nullptr);
+        // End any cinematic the scripts started so it does not leak into the
+        // next play session through the process-wide player.
+        resetCinematicPlayback();
         scriptsRunning = false;
     }
 
@@ -417,6 +426,7 @@ namespace kemena
         // Reclaim the host-API context in case another world (preview/thumbnail)
         // hijacked it since the last frame — otherwise getSelf() returns null.
         setActiveScriptContext(scriptManager);
+        setActiveScriptWorld(this);
 
         scriptManager->setDeltaTime(deltaTime);
         std::vector<kObject *> objects = collectAllObjects();
@@ -454,6 +464,10 @@ namespace kemena
                 scriptManager->callEvent(inst, K_SCRIPT_LATE_UPDATE);
             }
         }
+
+        // Advance the active cinematic after the scripts ran, so a cinematic
+        // started this frame has its first pose applied before rendering.
+        updateCinematicPlayback(deltaTime);
     }
 
     void kWorld::fixedUpdateScripts(float fixedDeltaTime)

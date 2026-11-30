@@ -11,9 +11,19 @@
 #include "kphysicsmanager.h"
 #include "kphysicsobject.h"
 #include "kcharactercontroller.h"
+#include "kworld.h"
+
+#include <nlohmann/json.hpp>
 
 #include <new>
 #include <cstdio>
+#include <cmath>
+#include <exception>
+#include <fstream>
+#include <string>
+#include <vector>
+#include <algorithm>
+#include <unordered_map>
 
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
@@ -26,6 +36,11 @@ namespace kemena
     // exist (e.g. editor previews), the world about to run scripts must reclaim
     // it via setActiveScriptContext() — see kWorld::updateScripts().
     static kScriptManager *g_boundManager = nullptr;
+
+    // World whose scene objects receive cinematic playback transforms. Set by
+    // kWorld at the start of every script-dispatch pass (setActiveScriptWorld),
+    // same lifetime rules as g_boundManager above.
+    static kWorld *g_boundWorld = nullptr;
 
     // -----------------------------------------------------------------------
     // kVec3 value type helpers
@@ -387,6 +402,275 @@ namespace kemena
     static void  ccMove(kCharacterController *c, const kVec3 &d)             { if (c) c->move(d); }
 
     // -----------------------------------------------------------------------
+    // Cinematic playback
+    //
+    // Process-wide player for .cinematic documents. The Logic Graph's
+    // "Cinematic" nodes emit calls to the globals below; the player stores the
+    // parsed transform tracks and poses the matching scene objects (by UUID)
+    // of the world whose scripts are currently running. The JSON layout mirrors
+    // the editor's AnimationDoc (the Cinematic panel's save format).
+    // -----------------------------------------------------------------------
+
+    namespace
+    {
+        struct kCinematicKeyframe
+        {
+            float time   = 0.0f;
+            kVec3 value  = kVec3(0.0f);
+            int   easing = 0; ///< Index into the editor's AnimEasing enum.
+        };
+
+        enum class kCinematicProperty { Position = 0, Rotation, Scale };
+
+        struct kCinematicTrack
+        {
+            std::string                     objectUuid;
+            kCinematicProperty              property = kCinematicProperty::Position;
+            std::vector<kCinematicKeyframe> keyframes;
+        };
+
+        struct kCinematicRuntime
+        {
+            bool        loaded   = false;
+            bool        active   = false;
+            bool        paused   = false;
+            float       time     = 0.0f;
+            float       speed    = 1.0f;
+            float       duration = 0.0f;
+            std::string path;
+            std::vector<kCinematicTrack> tracks;
+        };
+
+        kCinematicRuntime g_cinematic;
+
+        float cinematicEase(float t, int e)
+        {
+            switch (e)
+            {
+                case 1:  return t < 1.0f ? 0.0f : 1.0f;                    // Step
+                case 2:  return t * t;                                     // Ease In
+                case 3:  return 1.0f - (1.0f - t) * (1.0f - t);            // Ease Out
+                case 4:  return t < 0.5f ? 2.0f * t * t
+                                         : 1.0f - std::pow(-2.0f * t + 2.0f, 2.0f) * 0.5f;
+                case 5:  return t * t * t;                                 // Cubic In
+                case 6:  return 1.0f - std::pow(1.0f - t, 3.0f);           // Cubic Out
+                case 7:  return t < 0.5f ? 4.0f * t * t * t
+                                         : 1.0f - std::pow(-2.0f * t + 2.0f, 3.0f) * 0.5f;
+                case 8:  return 1.0f - std::cos(t * 3.14159265f * 0.5f);   // Sine In
+                case 9:  return std::sin(t * 3.14159265f * 0.5f);          // Sine Out
+                case 10: return -(std::cos(3.14159265f * t) - 1.0f) * 0.5f;// Sine In/Out
+                default: return t;                                         // Linear
+            }
+        }
+
+        int cinematicEasingIndex(const std::string &name)
+        {
+            if (name == "Step")        return 1;
+            if (name == "Ease In")     return 2;
+            if (name == "Ease Out")    return 3;
+            if (name == "Ease In/Out") return 4;
+            if (name == "Cubic In")    return 5;
+            if (name == "Cubic Out")   return 6;
+            if (name == "Cubic In/Out")return 7;
+            if (name == "Sine In")     return 8;
+            if (name == "Sine Out")    return 9;
+            if (name == "Sine In/Out") return 10;
+            return 0; // Linear
+        }
+
+        kVec3 cinematicSample(const kCinematicTrack &track, float time)
+        {
+            const auto &ks = track.keyframes;
+            if (ks.empty())
+                return kVec3(0.0f);
+            if (time <= ks.front().time) return ks.front().value;
+            if (time >= ks.back().time)  return ks.back().value;
+
+            for (size_t i = 0; i + 1 < ks.size(); ++i)
+            {
+                const auto &a = ks[i];
+                const auto &b = ks[i + 1];
+                if (time >= a.time && time <= b.time)
+                {
+                    float dt = b.time - a.time;
+                    if (dt < 0.0001f)
+                        return a.value;
+                    float t = cinematicEase((time - a.time) / dt, a.easing);
+                    return a.value + (b.value - a.value) * t;
+                }
+            }
+            return ks.back().value;
+        }
+
+        void cinematicApply(float time)
+        {
+            if (!g_boundWorld)
+                return;
+
+            // Index the scene once instead of walking it per track.
+            std::unordered_map<std::string, kObject *> byUuid;
+            for (kObject *o : g_boundWorld->getAllObjects())
+                if (o)
+                    byUuid[o->getUuid()] = o;
+
+            const float d2r = 3.14159265358979f / 180.0f;
+            for (const auto &track : g_cinematic.tracks)
+            {
+                if (track.keyframes.empty())
+                    continue;
+                auto it = byUuid.find(track.objectUuid);
+                if (it == byUuid.end() || !it->second)
+                    continue;
+
+                kObject *obj = it->second;
+                kVec3 v = cinematicSample(track, time);
+                switch (track.property)
+                {
+                    case kCinematicProperty::Position:
+                        obj->setPositionForced(v);
+                        break;
+                    case kCinematicProperty::Rotation:
+                        // Stored in degrees; glm::quat expects radians.
+                        obj->setRotationForced(
+                            kQuat(kVec3(v.x * d2r, v.y * d2r, v.z * d2r)));
+                        break;
+                    case kCinematicProperty::Scale:
+                        obj->setScaleForced(v);
+                        break;
+                }
+            }
+        }
+
+        void cinematicLoad(const std::string &path)
+        {
+            g_cinematic.loaded = false;
+            g_cinematic.tracks.clear();
+            g_cinematic.path     = path;
+            g_cinematic.duration = 0.0f;
+
+            std::ifstream in(path);
+            if (!in.is_open())
+            {
+                kScriptManager::handleScriptPrint(
+                    ("playCinematic: cannot open " + path).c_str());
+                return;
+            }
+
+            nlohmann::json j;
+            try
+            {
+                in >> j;
+            }
+            catch (const std::exception &ex)
+            {
+                kScriptManager::handleScriptPrint(
+                    ("playCinematic: invalid JSON in " + path + " (" + ex.what() + ")").c_str());
+                return;
+            }
+
+            g_cinematic.duration = j.value("duration", 5.0f);
+            if (j.contains("tracks") && j["tracks"].is_array())
+            {
+                for (const auto &tj : j["tracks"])
+                {
+                    kCinematicTrack track;
+                    track.objectUuid = tj.value("objectUuid", std::string());
+                    const std::string prop = tj.value("property", std::string("Position"));
+                    if (prop == "Rotation")      track.property = kCinematicProperty::Rotation;
+                    else if (prop == "Scale")    track.property = kCinematicProperty::Scale;
+                    else if (prop == "Event")    continue; // script events not driven here
+                    else                         track.property = kCinematicProperty::Position;
+
+                    if (tj.contains("keyframes") && tj["keyframes"].is_array())
+                    {
+                        for (const auto &kj : tj["keyframes"])
+                        {
+                            kCinematicKeyframe k;
+                            k.time   = kj.value("time", 0.0f);
+                            k.easing = cinematicEasingIndex(kj.value("easing", std::string("Linear")));
+                            if (kj.contains("value") && kj["value"].is_array() &&
+                                kj["value"].size() >= 3)
+                                k.value = kVec3(kj["value"][0].get<float>(),
+                                                kj["value"][1].get<float>(),
+                                                kj["value"][2].get<float>());
+                            track.keyframes.push_back(k);
+                        }
+                    }
+
+                    std::stable_sort(track.keyframes.begin(), track.keyframes.end(),
+                        [](const kCinematicKeyframe &a, const kCinematicKeyframe &b) {
+                            return a.time < b.time;
+                        });
+                    g_cinematic.tracks.push_back(std::move(track));
+                }
+            }
+
+            g_cinematic.loaded = true;
+        }
+
+        void scriptPlayCinematic(const kString &path)
+        {
+            if (path.empty())
+                return;
+            cinematicLoad(path);
+            if (!g_cinematic.loaded)
+                return;
+
+            g_cinematic.active = true;
+            g_cinematic.paused = false;
+            g_cinematic.time   = 0.0f;
+            if (g_cinematic.speed < 0.0f)
+                g_cinematic.speed = 1.0f;
+            cinematicApply(0.0f);
+        }
+
+        void scriptPauseCinematic()
+        {
+            if (g_cinematic.active)
+                g_cinematic.paused = true;
+        }
+
+        void scriptStopCinematic()
+        {
+            g_cinematic.active = false;
+            g_cinematic.paused = false;
+            g_cinematic.time   = 0.0f;
+        }
+
+        void scriptSetCinematicTime(float time)
+        {
+            if (!g_cinematic.loaded)
+                return;
+            if (time < 0.0f)
+                time = 0.0f;
+            if (g_cinematic.duration > 0.0f && time > g_cinematic.duration)
+                time = g_cinematic.duration;
+            g_cinematic.time = time;
+            cinematicApply(g_cinematic.time);
+        }
+
+        float scriptGetCinematicTime()
+        {
+            return g_cinematic.time;
+        }
+
+        bool scriptIsCinematicPlaying()
+        {
+            return g_cinematic.active && !g_cinematic.paused;
+        }
+
+        void scriptSetCinematicSpeed(float speed)
+        {
+            g_cinematic.speed = speed < 0.0f ? 0.0f : speed;
+        }
+
+        float scriptGetCinematicSpeed()
+        {
+            return g_cinematic.speed;
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // Registration
     // -----------------------------------------------------------------------
 
@@ -394,6 +678,34 @@ namespace kemena
     {
         // Lightweight: only repoints the host-API context. No engine work.
         g_boundManager = manager;
+    }
+
+    void setActiveScriptWorld(kWorld *world)
+    {
+        // Lightweight: only repoints the cinematic target world.
+        g_boundWorld = world;
+    }
+
+    void updateCinematicPlayback(float deltaTime)
+    {
+        if (!g_cinematic.active || g_cinematic.paused)
+            return;
+
+        g_cinematic.time += deltaTime * g_cinematic.speed;
+        if (g_cinematic.duration > 0.0f && g_cinematic.time >= g_cinematic.duration)
+        {
+            // Cinematics play once; the player stops when it reaches the end.
+            g_cinematic.time   = g_cinematic.duration;
+            g_cinematic.active = false;
+        }
+        cinematicApply(g_cinematic.time);
+    }
+
+    void resetCinematicPlayback()
+    {
+        g_cinematic.active = false;
+        g_cinematic.paused = false;
+        g_cinematic.time   = 0.0f;
     }
 
     void registerScriptBindings(kScriptManager *manager)
@@ -740,6 +1052,24 @@ namespace kemena
         // --- Animation --------------------------------------------------------
         r = e->RegisterGlobalFunction("kAnimator@ getAnimator(kObject@)",
                                       asFUNCTION(scriptGetAnimator), asCALL_CDECL); assert(r >= 0);
+
+        // --- Cinematic playback -----------------------------------------------
+        r = e->RegisterGlobalFunction("void playCinematic(const string &in)",
+                                      asFUNCTION(scriptPlayCinematic), asCALL_CDECL); assert(r >= 0);
+        r = e->RegisterGlobalFunction("void pauseCinematic()",
+                                      asFUNCTION(scriptPauseCinematic), asCALL_CDECL); assert(r >= 0);
+        r = e->RegisterGlobalFunction("void stopCinematic()",
+                                      asFUNCTION(scriptStopCinematic), asCALL_CDECL); assert(r >= 0);
+        r = e->RegisterGlobalFunction("void setCinematicTime(float)",
+                                      asFUNCTION(scriptSetCinematicTime), asCALL_CDECL); assert(r >= 0);
+        r = e->RegisterGlobalFunction("float getCinematicTime()",
+                                      asFUNCTION(scriptGetCinematicTime), asCALL_CDECL); assert(r >= 0);
+        r = e->RegisterGlobalFunction("bool isCinematicPlaying()",
+                                      asFUNCTION(scriptIsCinematicPlaying), asCALL_CDECL); assert(r >= 0);
+        r = e->RegisterGlobalFunction("void setCinematicSpeed(float)",
+                                      asFUNCTION(scriptSetCinematicSpeed), asCALL_CDECL); assert(r >= 0);
+        r = e->RegisterGlobalFunction("float getCinematicSpeed()",
+                                      asFUNCTION(scriptGetCinematicSpeed), asCALL_CDECL); assert(r >= 0);
 
         // --- Physics ----------------------------------------------------------
         r = e->RegisterGlobalFunction("void setPhysicsGravity(const kVec3 &in)",

@@ -350,6 +350,7 @@ namespace kemena
             float  f      = 0.0f;
             bool   b      = false;
             float  vec[3] = {0.0f, 0.0f, 0.0f};
+            kString str;  ///< Value for "string" and "cinematic" globals.
             void  *handle = nullptr;
         };
 

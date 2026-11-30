@@ -109,6 +109,14 @@ namespace kemena
             case kScriptNodeType::GetAnimatorInt:     return "Get Integer";
             case kScriptNodeType::Lerp:               return "Lerp";
             case kScriptNodeType::DestroyObject:      return "Destroy GameObject";
+            case kScriptNodeType::PlayCinematic:      return "Play Cinematic";
+            case kScriptNodeType::PauseCinematic:     return "Pause Cinematic";
+            case kScriptNodeType::StopCinematic:      return "Stop Cinematic";
+            case kScriptNodeType::SetCinematicTime:   return "Set Cinematic Time";
+            case kScriptNodeType::GetCinematicTime:   return "Get Cinematic Time";
+            case kScriptNodeType::IsCinematicPlaying: return "Is Cinematic Playing";
+            case kScriptNodeType::SetCinematicSpeed:  return "Set Cinematic Speed";
+            case kScriptNodeType::GetCinematicSpeed:  return "Get Cinematic Speed";
             default:                                return "Node";
         }
     }
@@ -126,6 +134,7 @@ namespace kemena
             case kScriptVarType::Animator:    return "animator";
             case kScriptVarType::AudioSource: return "audio source";
             case kScriptVarType::Material:    return "material";
+            case kScriptVarType::Cinematic:   return "cinematic";
             default:                          return "float";
         }
     }
@@ -134,17 +143,18 @@ namespace kemena
     {
         switch (type)
         {
-            case kScriptVarType::Int:    return kScriptPinType::Int;
-            case kScriptVarType::Float:  return kScriptPinType::Float;
-            case kScriptVarType::Bool:   return kScriptPinType::Bool;
-            case kScriptVarType::Vec3:   return kScriptPinType::Vec3;
-            case kScriptVarType::String: return kScriptPinType::String;
+            case kScriptVarType::Int:       return kScriptPinType::Int;
+            case kScriptVarType::Float:     return kScriptPinType::Float;
+            case kScriptVarType::Bool:      return kScriptPinType::Bool;
+            case kScriptVarType::Vec3:      return kScriptPinType::Vec3;
+            case kScriptVarType::String:    return kScriptPinType::String;
+            case kScriptVarType::Cinematic: return kScriptPinType::Cinematic;
             // All object handles interoperate on the Object pin type.
             case kScriptVarType::Object:
             case kScriptVarType::Animator:
             case kScriptVarType::AudioSource:
             case kScriptVarType::Material:
-            default:                     return kScriptPinType::Object;
+            default:                        return kScriptPinType::Object;
         }
     }
 
@@ -665,6 +675,44 @@ namespace kemena
                 out("", kScriptPinType::Exec);
                 break;
 
+            // --- Cinematic playback ------------------------------------------
+            case kScriptNodeType::PlayCinematic:
+                in("", kScriptPinType::Exec);
+                in("Cinematic", kScriptPinType::Cinematic);
+                out("", kScriptPinType::Exec);
+                break;
+
+            case kScriptNodeType::PauseCinematic:
+            case kScriptNodeType::StopCinematic:
+                in("", kScriptPinType::Exec);
+                out("", kScriptPinType::Exec);
+                break;
+
+            case kScriptNodeType::SetCinematicTime:
+                in("", kScriptPinType::Exec);
+                in("Time", kScriptPinType::Float);
+                out("", kScriptPinType::Exec);
+                break;
+
+            case kScriptNodeType::GetCinematicTime:
+                out("Time", kScriptPinType::Float);
+                break;
+
+            case kScriptNodeType::IsCinematicPlaying:
+                out("Playing", kScriptPinType::Bool);
+                break;
+
+            case kScriptNodeType::SetCinematicSpeed:
+                in("", kScriptPinType::Exec);
+                in("Speed", kScriptPinType::Float);
+                out("", kScriptPinType::Exec);
+                defFloatPin("Speed", 1.0f);
+                break;
+
+            case kScriptNodeType::GetCinematicSpeed:
+                out("Speed", kScriptPinType::Float);
+                break;
+
             case kScriptNodeType::Anchor:
                 in("In", kScriptPinType::Float);
                 out("Out", kScriptPinType::Float);
@@ -970,6 +1018,23 @@ namespace kemena
                         }
                         break;
                     }
+
+                    // Play Cinematic originally took a plain String "File" input.
+                    // Newer graphs use a Cinematic asset-reference pin named
+                    // "Cinematic"; retype/rename the legacy pin on load so old
+                    // documents keep compiling to the same playCinematic() call.
+                    case kScriptNodeType::PlayCinematic:
+                    {
+                        for (auto &p : n.inputs)
+                        {
+                            if (p.type == kScriptPinType::Exec)
+                                continue;
+                            p.name = "Cinematic";
+                            p.type = kScriptPinType::Cinematic;
+                        }
+                        break;
+                    }
+
                     default:
                         break;
                 }
@@ -1059,6 +1124,8 @@ namespace kemena
                 case kScriptVarType::Animator:    return "kAnimator@";
                 case kScriptVarType::AudioSource: return "kAudioSource@";
                 case kScriptVarType::Material:    return "kMaterial@";
+                // A cinematic variable is an asset reference stored as its path.
+                case kScriptVarType::Cinematic:   return "string";
                 default:                          return "float";
             }
         }
@@ -1088,7 +1155,9 @@ namespace kemena
                     return "kVec3(" + formatFloat(v.defVec[0]) + ", " +
                            formatFloat(v.defVec[1]) + ", " +
                            formatFloat(v.defVec[2]) + ")";
-                case kScriptVarType::String: return "\"" + escapeString(v.defStr) + "\"";
+                case kScriptVarType::String:
+                case kScriptVarType::Cinematic:
+                    return "\"" + escapeString(v.defStr) + "\"";
                 default:                     return "null";
             }
         }
@@ -1170,7 +1239,9 @@ namespace kemena
                     case kScriptPinType::Float:  return formatFloat(p.defFloat);
                     case kScriptPinType::Int:    return std::to_string(p.defInt);
                     case kScriptPinType::Bool:   return p.defBool ? "true" : "false";
-                    case kScriptPinType::String: return "\"" + escapeString(p.defStr) + "\"";
+                    case kScriptPinType::String:
+                    case kScriptPinType::Cinematic:
+                        return "\"" + escapeString(p.defStr) + "\"";
                     case kScriptPinType::Vec3:
                         return "kVec3(" + formatFloat(p.defVec[0]) + ", " +
                                formatFloat(p.defVec[1]) + ", " +
@@ -1208,11 +1279,13 @@ namespace kemena
 
                 // Multiple wires feed one input — combine their values.
                 // Numeric / Vec3 are summed, strings concatenated, bools OR'd.
-                // Object handles can't be merged, so keep the first source.
+                // Object / Cinematic references can't be merged, so keep the
+                // first source.
                 const char *sep = " + ";
                 if (pin.type == kScriptPinType::Bool)
                     sep = " || ";
-                else if (pin.type == kScriptPinType::Object)
+                else if (pin.type == kScriptPinType::Object ||
+                         pin.type == kScriptPinType::Cinematic)
                     return terms[0];
 
                 kString s;
@@ -1337,6 +1410,13 @@ namespace kemena
                     case kScriptNodeType::GetMasterVolume:
                         return "getMasterVolume()";
 
+                    case kScriptNodeType::GetCinematicTime:
+                        return "getCinematicTime()";
+                    case kScriptNodeType::IsCinematicPlaying:
+                        return "isCinematicPlaying()";
+                    case kScriptNodeType::GetCinematicSpeed:
+                        return "getCinematicSpeed()";
+
                     case kScriptNodeType::GetAnimator:
                         return "getAnimator(" + emitNamedInput(n, "Target") + ")";
                     case kScriptNodeType::GetAnimatorSpeed:
@@ -1433,6 +1513,16 @@ namespace kemena
                                emitNamedInput(n, "Pitch") + ");";
                     case kScriptNodeType::StopAllSounds:
                         return "stopAllAudio();";
+                    case kScriptNodeType::PlayCinematic:
+                        return "playCinematic(" + emitNamedInput(n, "Cinematic") + ");";
+                    case kScriptNodeType::PauseCinematic:
+                        return "pauseCinematic();";
+                    case kScriptNodeType::StopCinematic:
+                        return "stopCinematic();";
+                    case kScriptNodeType::SetCinematicTime:
+                        return "setCinematicTime(" + emitNamedInput(n, "Time") + ");";
+                    case kScriptNodeType::SetCinematicSpeed:
+                        return "setCinematicSpeed(" + emitNamedInput(n, "Speed") + ");";
                     case kScriptNodeType::SetMasterVolume:
                         return "setMasterVolume(" + emitNamedInput(n, "Volume") + ");";
                     case kScriptNodeType::SetListenerPosition:
@@ -1684,7 +1774,13 @@ namespace kemena
         {
             if (v.name.empty())
                 continue;
-            code += varTypeDecl(v.type) + " " + v.name + " = " + varDefault(v) + ";\n";
+            code += varTypeDecl(v.type) + " " + v.name + " = " + varDefault(v) + ";";
+            // Cinematic variables are strings to AngelScript, but the editor's
+            // Inspector needs to know they reference a .cinematic asset so it
+            // can offer the project-asset picker instead of a text field.
+            if (v.type == kScriptVarType::Cinematic)
+                code += "  // @cinematic";
+            code += "\n";
         }
         if (!graph.variables.empty())
             code += "\n";

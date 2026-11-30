@@ -42,6 +42,7 @@ namespace kemena
         Vec3,     ///< 3-component vector value.
         Object,   ///< kObject handle.
         Int,      ///< Integer value.
+        Cinematic,///< Reference to a .cinematic asset (path-carrying value).
     };
 
     /**
@@ -63,6 +64,7 @@ namespace kemena
         Animator,        ///< kAnimator handle.
         AudioSource,     ///< kAudioSource handle.
         Material,        ///< kMaterial handle.
+        Cinematic,       ///< Reference to a .cinematic asset (stored as its path).
     };
 
     /**
@@ -216,6 +218,18 @@ namespace kemena
 
         // --- Object lifecycle (kept last to preserve serialised ids) ----------
         DestroyObject, ///< Destroys a GameObject: removes it from the scene.
+
+        // --- Cinematic playback (kept last to preserve serialised ids) --------
+        // These drive a runtime .cinematic document (scene-object transform
+        // tracks). The player is process-wide; a second Play starts from zero.
+        PlayCinematic,      ///< Starts playing a .cinematic file from its beginning.
+        PauseCinematic,     ///< Freezes the active cinematic at its current time.
+        StopCinematic,      ///< Stops the active cinematic and rewinds it to 0.
+        SetCinematicTime,   ///< Seeks the active cinematic to a time in seconds.
+        GetCinematicTime,   ///< Reads the active cinematic's playback time (seconds).
+        IsCinematicPlaying, ///< True while a cinematic is playing (not paused/stopped).
+        SetCinematicSpeed,  ///< Sets cinematic playback speed (1.0 = normal).
+        GetCinematicSpeed,  ///< Reads cinematic playback speed.
 
         Count ///< Sentinel (number of node types).
     };
