@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <cstdio>
+#include <vector>
 
 namespace fs = std::filesystem;
 
@@ -25,27 +26,42 @@ void kFileSystem::init(const kString& exeDir, const kString& dataDir)
     if (s_initialized)
         return;
 
+    std::error_code ec;
     fs::path exePath(exeDir);
+
+    // Accept the executable path itself (.../MyGame.exe) as well as a directory.
+    // The package is named after the executable, not after its folder.
+    fs::path exeFile = exePath.filename();
+    if (exePath.has_extension() && fs::is_regular_file(exePath, ec))
+    {
+        exeFile = exePath.filename();
+        exePath = exePath.parent_path();
+    }
+    if (exePath.empty())
+        exePath = fs::current_path();
+
     fs::path dataPath = exePath / dataDir;
 
-    // 1. Look for a .kpak file next to the executable
-    //    e.g. MyGame.exe → MyGame.kpak  or  data.kpak
-    std::error_code ec;
-
-    // Try <exeName>.kpak
-    fs::path exeFile = exePath.filename();
-    fs::path pakPath1 = exePath / (exeFile.stem().string() + ".kpak");
-
-    // Try data.kpak
-    fs::path pakPath2 = exePath / "data.kpak";
-
-    // Try <dataDir>.kpak
-    fs::path pakPath3 = exePath / (dataDir + ".kpak");
+    // Prefer the .pak extension used by the editor's publish step, but keep
+    // accepting .kpak for packages created by older builds.
+    const std::string stem = exeFile.stem().string();
+    std::vector<fs::path> candidates = {
+        exePath / (stem + ".pak"),
+        exePath / (stem + ".kpak"),
+        exePath / "data.pak",
+        exePath / "data.kpak",
+        exePath / (dataDir + ".pak"),
+        exePath / (dataDir + ".kpak")};
 
     fs::path chosenPak;
-    if (fs::exists(pakPath1, ec))       chosenPak = pakPath1;
-    else if (fs::exists(pakPath2, ec))  chosenPak = pakPath2;
-    else if (fs::exists(pakPath3, ec))  chosenPak = pakPath3;
+    for (const auto &candidate : candidates)
+    {
+        if (fs::exists(candidate, ec))
+        {
+            chosenPak = candidate;
+            break;
+        }
+    }
 
     if (!chosenPak.empty())
     {

@@ -12,6 +12,8 @@
 #include "kphysicsobject.h"
 #include "kcharactercontroller.h"
 #include "kworld.h"
+#include "kcamera.h"
+#include "kfilesystem.h"
 
 #include <nlohmann/json.hpp>
 
@@ -23,6 +25,9 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <cstring>
+#include <filesystem>
+#include <functional>
 #include <unordered_map>
 
 #include <glm/glm.hpp>
@@ -405,10 +410,16 @@ namespace kemena
     // Cinematic playback
     //
     // Process-wide player for .cinematic documents. The Logic Graph's
-    // "Cinematic" nodes emit calls to the globals below; the player stores the
-    // parsed transform tracks and poses the matching scene objects (by UUID)
-    // of the world whose scripts are currently running. The JSON layout mirrors
-    // the editor's AnimationDoc (the Cinematic panel's save format).
+    // "Cinematic" nodes and the script globals below drive it. A document can:
+    //  - pose scene objects with Position/Rotation/Scale/LookAt tracks,
+    //  - switch the render camera to a chosen camera object, with a start
+    //    transition (cut / fade / blend / fade + blend),
+    //  - call named script functions at event keyframes (resolved on the target
+    //    object, its parents or its children),
+    //  - end by holding the final frame (pause) or by returning to the game
+    //    camera (optionally fading back).
+    // The JSON layout mirrors the editor's AnimationDoc (the Cinematic panel's
+    // save format).
     // -----------------------------------------------------------------------
 
     namespace
@@ -420,7 +431,7 @@ namespace kemena
             int   easing = 0; ///< Index into the editor's AnimEasing enum.
         };
 
-        enum class kCinematicProperty { Position = 0, Rotation, Scale };
+        enum class kCinematicProperty { Position = 0, Rotation, Scale, LookAt };
 
         struct kCinematicTrack
         {
@@ -429,19 +440,63 @@ namespace kemena
             std::vector<kCinematicKeyframe> keyframes;
         };
 
+        struct kCinematicEvent
+        {
+            float       time = 0.0f;
+            std::string functionName;
+            std::string objectUuid; ///< Empty = every object in the world.
+            std::string params;     ///< JSON argument text (empty = no argument).
+            bool        fired = false;
+        };
+
+        enum class kCinematicPhase { Inactive = 0, TransitionIn, Playing, Ending, Held };
+
         struct kCinematicRuntime
         {
             bool        loaded   = false;
             bool        active   = false;
             bool        paused   = false;
+            bool        endReached = false;
             float       time     = 0.0f;
             float       speed    = 1.0f;
             float       duration = 0.0f;
             std::string path;
             std::vector<kCinematicTrack> tracks;
+            std::vector<kCinematicEvent> events;
+
+            std::string cameraUuid;
+            int         transitionType = 0;      ///< 0 cut, 1 fade, 2 blend, 3 fade + blend.
+            float       transitionDuration = 0.0f;
+            int         endMode = 0;             ///< 0 hold at end, 1 return to game camera.
+            float       endFade = 0.0f;
+            kVec3       fadeColor = kVec3(0.0f);
+            kVec3       endFadeColor = kVec3(0.0f);
+
+            kCinematicPhase phase = kCinematicPhase::Inactive;
+            float           phaseTime = 0.0f;
+
+            kCamera    *camera = nullptr;
+            bool        cameraActive = false;
+            bool        cameraPoseOverridden = false;
+            bool        cameraOriginalSaved = false;
+            int         cameraOriginalType = 0;
+            kVec3       cameraOriginalPosition = kVec3(0.0f);
+            kQuat       cameraOriginalRotation = kQuat(1.0f, 0.0f, 0.0f, 0.0f);
+            kVec3       cameraOriginalLookAt = kVec3(0.0f);
+
+            bool        hasStartPose = false;
+            kVec3       startPosition = kVec3(0.0f);
+            kQuat       startRotation = kQuat(1.0f, 0.0f, 0.0f, 0.0f);
+            kVec3       transitionTargetPosition = kVec3(0.0f);
+            kQuat       transitionTargetRotation = kQuat(1.0f, 0.0f, 0.0f, 0.0f);
+
+            float       fadeAlpha = 0.0f;
+            kVec3       currentFadeColor = kVec3(0.0f);
         };
 
         kCinematicRuntime g_cinematic;
+        kCamera          *g_cinematicGameCamera = nullptr;
+        std::string       g_cinematicBasePath;
 
         float cinematicEase(float t, int e)
         {
@@ -502,6 +557,112 @@ namespace kemena
             return ks.back().value;
         }
 
+        // -------------------------------------------------------------------
+        // Camera helpers
+        // -------------------------------------------------------------------
+
+        kCamera *cinematicCameraCast(kObject *obj)
+        {
+            if (!obj || obj->getType() != NODE_TYPE_CAMERA)
+                return nullptr;
+            return static_cast<kCamera *>(obj);
+        }
+
+        /** @brief World-space orientation of a camera (locked cameras use look-at). */
+        kQuat cinematicOrientation(kCamera *cam)
+        {
+            if (!cam)
+                return kQuat(1.0f, 0.0f, 0.0f, 0.0f);
+            if (cam->getCameraType() == kCameraType::CAMERA_TYPE_FREE)
+                return cam->getGlobalRotation();
+
+            const kVec3 eye = cam->getGlobalPosition();
+            const kVec3 target = cam->getLookAt();
+            if (glm::length(target - eye) < 1e-5f)
+                return cam->getGlobalRotation();
+            kMat4 view = glm::lookAt(eye, target, kVec3(0.0f, 1.0f, 0.0f));
+            return glm::normalize(glm::quat_cast(glm::inverse(glm::mat3(view))));
+        }
+
+        kQuat cinematicQuatSlerp(kQuat a, kQuat b, float t)
+        {
+            float d = glm::dot(a, b);
+            if (d < 0.0f)
+            {
+                b = -b;
+                d = -d;
+            }
+            if (d > 0.9995f)
+                return glm::normalize(a + (b - a) * t);
+            const float theta0 = std::acos(glm::clamp(d, -1.0f, 1.0f));
+            const float theta = theta0 * t;
+            const kQuat c = glm::normalize(b - a * d);
+            return a * std::cos(theta) + c * std::sin(theta);
+        }
+
+        /** @brief Forces the camera to a world pose by switching it to free mode. */
+        void cinematicSetWorldPose(kCamera *cam, const kVec3 &worldPos, const kQuat &worldRot)
+        {
+            kVec3 localPos = worldPos;
+            kQuat localRot = worldRot;
+            if (kObject *parent = cam->getParent())
+            {
+                const kQuat parentRot = parent->getGlobalRotation();
+                const kVec3 parentPos = parent->getGlobalPosition();
+                localPos = glm::inverse(parentRot) * (worldPos - parentPos);
+                localRot = glm::normalize(glm::inverse(parentRot) * worldRot);
+            }
+            cam->setCameraType(kCameraType::CAMERA_TYPE_FREE);
+            cam->setPositionForced(localPos);
+            cam->setRotationForced(localRot);
+            g_cinematic.cameraPoseOverridden = true;
+        }
+
+        /** @brief Restores the camera's authored camera type after a blend. */
+        void cinematicRestoreCameraType()
+        {
+            if (!g_cinematic.camera || !g_cinematic.cameraPoseOverridden)
+                return;
+            g_cinematic.camera->setCameraType((kCameraType)g_cinematic.cameraOriginalType);
+            g_cinematic.cameraPoseOverridden = false;
+        }
+
+        /** @brief Restores the camera's authored pose + type (end of playback). */
+        void cinematicRestoreCameraState()
+        {
+            kCamera *cam = g_cinematic.camera;
+            if (!cam || !g_cinematic.cameraOriginalSaved)
+                return;
+            cam->setCameraType((kCameraType)g_cinematic.cameraOriginalType);
+            cam->setPosition(g_cinematic.cameraOriginalPosition);
+            if (cam->getCameraType() == kCameraType::CAMERA_TYPE_LOCKED)
+                cam->setLookAt(g_cinematic.cameraOriginalLookAt);
+            else
+                cam->setRotation(g_cinematic.cameraOriginalRotation);
+            g_cinematic.cameraPoseOverridden = false;
+            g_cinematic.cameraOriginalSaved = false;
+        }
+
+        void cinematicResetSession()
+        {
+            cinematicRestoreCameraState();
+            g_cinematic.camera = nullptr;
+            g_cinematic.cameraActive = false;
+            g_cinematic.cameraPoseOverridden = false;
+            g_cinematic.cameraOriginalSaved = false;
+            g_cinematic.fadeAlpha = 0.0f;
+            g_cinematic.phase = kCinematicPhase::Inactive;
+            g_cinematic.phaseTime = 0.0f;
+            g_cinematic.active = false;
+            g_cinematic.paused = false;
+            g_cinematic.endReached = false;
+            g_cinematic.hasStartPose = false;
+        }
+
+        // -------------------------------------------------------------------
+        // Track application
+        // -------------------------------------------------------------------
+
         void cinematicApply(float time)
         {
             if (!g_boundWorld)
@@ -537,19 +698,86 @@ namespace kemena
                     case kCinematicProperty::Scale:
                         obj->setScaleForced(v);
                         break;
+                    case kCinematicProperty::LookAt:
+                        if (kCamera *cam = cinematicCameraCast(obj))
+                            cam->setLookAt(v);
+                        break;
                 }
             }
+        }
+
+        // -------------------------------------------------------------------
+        // Document loading
+        // -------------------------------------------------------------------
+
+        std::string cinematicReadText(const std::string &path)
+        {
+            auto readFile = [](const std::string &p) -> std::string
+            {
+                std::ifstream in(p, std::ios::binary);
+                if (!in.is_open())
+                    return {};
+                return std::string((std::istreambuf_iterator<char>(in)),
+                                   std::istreambuf_iterator<char>());
+            };
+
+            std::string text = readFile(path);
+            if (!text.empty())
+                return text;
+
+            if (!g_cinematicBasePath.empty())
+            {
+                text = readFile((std::filesystem::path(g_cinematicBasePath) / path).string());
+                if (!text.empty())
+                    return text;
+            }
+
+            std::vector<std::string> rels;
+            if (path.rfind("Assets/", 0) == 0)
+                rels.push_back(path.substr(7));
+            rels.push_back(path);
+
+            for (const std::string &rel : rels)
+            {
+                kString vfs = kFileSystem::readFileString(rel);
+                if (!vfs.empty())
+                    return std::string(vfs);
+                if (!g_cinematicBasePath.empty())
+                {
+                    text = readFile((std::filesystem::path(g_cinematicBasePath) / rel).string());
+                    if (!text.empty())
+                        return text;
+                }
+            }
+            return {};
+        }
+
+        kVec3 cinematicVec3FromJson(const nlohmann::json &j, const kVec3 &fallback = kVec3(0.0f))
+        {
+            if (j.is_array() && j.size() >= 3)
+                return kVec3(j[0].get<float>(), j[1].get<float>(), j[2].get<float>());
+            if (j.is_object() && j.contains("x") && j.contains("y") && j.contains("z"))
+                return kVec3(j["x"].get<float>(), j["y"].get<float>(), j["z"].get<float>());
+            return fallback;
         }
 
         void cinematicLoad(const std::string &path)
         {
             g_cinematic.loaded = false;
             g_cinematic.tracks.clear();
+            g_cinematic.events.clear();
             g_cinematic.path     = path;
             g_cinematic.duration = 0.0f;
+            g_cinematic.cameraUuid.clear();
+            g_cinematic.transitionType = 0;
+            g_cinematic.transitionDuration = 0.0f;
+            g_cinematic.endMode = 0;
+            g_cinematic.endFade = 0.0f;
+            g_cinematic.fadeColor = kVec3(0.0f);
+            g_cinematic.endFadeColor = kVec3(0.0f);
 
-            std::ifstream in(path);
-            if (!in.is_open())
+            const std::string text = cinematicReadText(path);
+            if (text.empty())
             {
                 kScriptManager::handleScriptPrint(
                     ("playCinematic: cannot open " + path).c_str());
@@ -559,7 +787,7 @@ namespace kemena
             nlohmann::json j;
             try
             {
-                in >> j;
+                j = nlohmann::json::parse(text);
             }
             catch (const std::exception &ex)
             {
@@ -569,6 +797,39 @@ namespace kemena
             }
 
             g_cinematic.duration = j.value("duration", 5.0f);
+
+            // Camera object used for the cinematic (optional).
+            if (j.contains("camera") && j["camera"].is_object())
+                g_cinematic.cameraUuid = j["camera"].value("uuid", std::string());
+            else
+                g_cinematic.cameraUuid = j.value("cameraUuid", std::string());
+
+            // Start transition.
+            if (j.contains("transition") && j["transition"].is_object())
+            {
+                const auto &tr = j["transition"];
+                const std::string type = tr.value("type", std::string("cut"));
+                if (type == "fade")       g_cinematic.transitionType = 1;
+                else if (type == "blend") g_cinematic.transitionType = 2;
+                else if (type == "fade_blend" || type == "fadeBlend" || type == "fadefade")
+                    g_cinematic.transitionType = 3;
+                else                      g_cinematic.transitionType = 0;
+                g_cinematic.transitionDuration = tr.value("duration", 1.0f);
+                if (tr.contains("fadeColor"))
+                    g_cinematic.fadeColor = cinematicVec3FromJson(tr["fadeColor"], kVec3(0.0f));
+            }
+
+            // End behavior.
+            if (j.contains("end") && j["end"].is_object())
+            {
+                const auto &en = j["end"];
+                const std::string mode = en.value("mode", std::string("pause"));
+                g_cinematic.endMode = (mode == "return" || mode == "stop") ? 1 : 0;
+                g_cinematic.endFade = en.value("fade", 0.0f);
+                if (en.contains("fadeColor"))
+                    g_cinematic.endFadeColor = cinematicVec3FromJson(en["fadeColor"], kVec3(0.0f));
+            }
+
             if (j.contains("tracks") && j["tracks"].is_array())
             {
                 for (const auto &tj : j["tracks"])
@@ -578,7 +839,8 @@ namespace kemena
                     const std::string prop = tj.value("property", std::string("Position"));
                     if (prop == "Rotation")      track.property = kCinematicProperty::Rotation;
                     else if (prop == "Scale")    track.property = kCinematicProperty::Scale;
-                    else if (prop == "Event")    continue; // script events not driven here
+                    else if (prop == "LookAt")   track.property = kCinematicProperty::LookAt;
+                    else if (prop == "Event")    continue; // events live in the global list
                     else                         track.property = kCinematicProperty::Position;
 
                     if (tj.contains("keyframes") && tj["keyframes"].is_array())
@@ -588,11 +850,8 @@ namespace kemena
                             kCinematicKeyframe k;
                             k.time   = kj.value("time", 0.0f);
                             k.easing = cinematicEasingIndex(kj.value("easing", std::string("Linear")));
-                            if (kj.contains("value") && kj["value"].is_array() &&
-                                kj["value"].size() >= 3)
-                                k.value = kVec3(kj["value"][0].get<float>(),
-                                                kj["value"][1].get<float>(),
-                                                kj["value"][2].get<float>());
+                            if (kj.contains("value"))
+                                k.value = cinematicVec3FromJson(kj["value"], kVec3(0.0f));
                             track.keyframes.push_back(k);
                         }
                     }
@@ -605,23 +864,509 @@ namespace kemena
                 }
             }
 
+            if (j.contains("events") && j["events"].is_array())
+            {
+                for (const auto &ej : j["events"])
+                {
+                    kCinematicEvent ev;
+                    ev.time         = ej.value("time", 0.0f);
+                    ev.functionName = ej.value("functionName", std::string());
+                    ev.objectUuid   = ej.value("objectUuid", std::string());
+                    ev.params       = ej.value("params", std::string());
+                    if (!ev.functionName.empty())
+                        g_cinematic.events.push_back(std::move(ev));
+                }
+                std::stable_sort(g_cinematic.events.begin(), g_cinematic.events.end(),
+                    [](const kCinematicEvent &a, const kCinematicEvent &b) {
+                        return a.time < b.time;
+                    });
+            }
+
             g_cinematic.loaded = true;
         }
+
+        // -------------------------------------------------------------------
+        // Event dispatch (script functions on the target, its parents/children)
+        // -------------------------------------------------------------------
+
+        kObject *cinematicFindObject(kWorld *world, const std::string &id)
+        {
+            if (!world || id.empty())
+                return nullptr;
+            for (kObject *o : world->getAllObjects())
+                if (o && (o->getUuid() == id || o->getName() == id))
+                    return o;
+            return nullptr;
+        }
+
+        void cinematicCollectEventTargets(kObject *target, std::vector<kObject *> &out)
+        {
+            if (!target)
+                return;
+            // 1. the target itself, 2. its parent chain, 3. its children (depth-first).
+            out.push_back(target);
+            for (kObject *p = target->getParent(); p; p = p->getParent())
+                out.push_back(p);
+            std::function<void(kObject *)> addChildren = [&](kObject *o)
+            {
+                for (kObject *c : o->getChildren())
+                {
+                    out.push_back(c);
+                    addChildren(c);
+                }
+            };
+            addChildren(target);
+        }
+
+        bool cinematicBuildEventArg(asIScriptEngine *engine, asIScriptFunction *fn,
+                                    const nlohmann::json &j, kObject *target,
+                                    kScriptManager::kScriptGlobalValue &arg)
+        {
+            if (!engine || !fn || fn->GetParamCount() != 1)
+                return false;
+
+            int typeId = 0;
+            asDWORD flags = 0;
+            fn->GetParam(0, &typeId, &flags);
+            const bool isHandle = (typeId & asTYPEID_OBJHANDLE) != 0;
+            const int base = typeId & ~(asTYPEID_OBJHANDLE | asTYPEID_HANDLETOCONST);
+            arg = kScriptManager::kScriptGlobalValue();
+
+            if (base == asTYPEID_BOOL)
+            {
+                if (!j.is_boolean() && !j.is_number())
+                    return false;
+                arg.typeName = "bool";
+                arg.b = j.is_boolean() ? j.get<bool>() : (j.get<double>() != 0.0);
+                return true;
+            }
+            if (base == asTYPEID_INT32 || base == asTYPEID_INT64)
+            {
+                if (!j.is_number())
+                    return false;
+                arg.typeName = "int";
+                arg.i = j.get<int>();
+                return true;
+            }
+            if (base == asTYPEID_FLOAT)
+            {
+                if (!j.is_number())
+                    return false;
+                arg.typeName = "float";
+                arg.f = j.get<float>();
+                return true;
+            }
+            if (base == asTYPEID_DOUBLE)
+            {
+                if (!j.is_number())
+                    return false;
+                arg.typeName = "double";
+                arg.f = j.get<double>();
+                return true;
+            }
+
+            asITypeInfo *ti = engine->GetTypeInfoById(typeId);
+            if (!ti)
+                return false;
+            const char *tn = ti->GetName();
+
+            if (isHandle)
+            {
+                if (std::strcmp(tn, "kObject") != 0)
+                    return false;
+                kObject *o = nullptr;
+                if (j.is_string())
+                    o = cinematicFindObject(g_boundWorld, j.get<std::string>());
+                else if (j.is_null())
+                    o = target;
+                arg.typeName = "kObject@";
+                arg.handle = o;
+                return true;
+            }
+            if (std::strcmp(tn, "kVec3") == 0)
+            {
+                if (!j.is_array() && !j.is_object())
+                    return false;
+                if (j.is_array() && j.size() < 3)
+                    return false;
+                if (j.is_object() && !(j.contains("x") && j.contains("y") && j.contains("z")))
+                    return false;
+                const kVec3 v = cinematicVec3FromJson(j);
+                arg.typeName = "kVec3";
+                arg.vec[0] = v.x;
+                arg.vec[1] = v.y;
+                arg.vec[2] = v.z;
+                return true;
+            }
+            if (std::strcmp(tn, "string") == 0)
+            {
+                if (!j.is_string())
+                    return false;
+                arg.typeName = "string";
+                arg.str = j.get<std::string>();
+                return true;
+            }
+            return false;
+        }
+
+        bool cinematicCallEvent(const kCinematicEvent &ev)
+        {
+            if (!g_boundManager || !g_boundManager->getEngine())
+                return false;
+            kWorld *world = g_boundWorld;
+            kObject *target = world ? cinematicFindObject(world, ev.objectUuid) : nullptr;
+            if (!ev.objectUuid.empty() && !target)
+                return false;
+
+            std::vector<kObject *> search;
+            if (target)
+                cinematicCollectEventTargets(target, search);
+            else if (world)
+                search = world->getAllObjects();
+
+            nlohmann::json argJson;
+            bool hasArgJson = false;
+            if (!ev.params.empty())
+            {
+                try
+                {
+                    argJson = nlohmann::json::parse(ev.params);
+                    hasArgJson = true;
+                }
+                catch (...)
+                {
+                    kScriptManager::handleScriptPrint(
+                        ("cinematic event: invalid params JSON for " + ev.functionName).c_str());
+                }
+            }
+
+            asIScriptEngine *engine = g_boundManager->getEngine();
+            for (kObject *obj : search)
+            {
+                if (!obj)
+                    continue;
+                for (const kScript &comp : obj->getScripts())
+                {
+                    if (!comp.isActive)
+                        continue;
+                    kScriptInstance *inst = g_boundManager->getInstance(comp.uuid);
+                    if (!inst || !inst->valid || !inst->module)
+                        continue;
+                    asIScriptFunction *fn = inst->module->GetFunctionByName(ev.functionName.c_str());
+                    if (!fn)
+                        continue;
+
+                    kScriptManager::kScriptGlobalValue arg;
+                    const int paramCount = fn->GetParamCount();
+                    if (paramCount > 1)
+                        continue;
+                    if (paramCount == 1 && (!hasArgJson || !cinematicBuildEventArg(engine, fn, argJson, target, arg)))
+                        continue;
+
+                    g_boundManager->setActiveObject(obj);
+                    const bool ok = g_boundManager->callFunction(
+                        inst, ev.functionName.c_str(), paramCount == 1 ? &arg : nullptr);
+                    if (ok)
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        void cinematicFireEvents()
+        {
+            for (auto &ev : g_cinematic.events)
+            {
+                if (ev.fired)
+                    continue;
+                if (ev.time > g_cinematic.time + 1e-4f)
+                    break; // sorted by time
+                ev.fired = true;
+                if (!cinematicCallEvent(ev))
+                {
+                    kScriptManager::handleScriptPrint(
+                        ("cinematic event: '" + ev.functionName + "' failed or was not found").c_str());
+                }
+            }
+        }
+
+        void cinematicRefreshEventFlags()
+        {
+            for (auto &ev : g_cinematic.events)
+                ev.fired = ev.time < g_cinematic.time - 1e-4f;
+        }
+
+        // -------------------------------------------------------------------
+        // State machine
+        // -------------------------------------------------------------------
+
+        void cinematicApplyCameraBlend(float alpha)
+        {
+            if (!g_cinematic.camera || !g_cinematic.hasStartPose)
+                return;
+            const float a = glm::clamp(alpha, 0.0f, 1.0f);
+            const kVec3 pos = g_cinematic.startPosition +
+                              (g_cinematic.transitionTargetPosition - g_cinematic.startPosition) * a;
+            const kQuat rot = cinematicQuatSlerp(g_cinematic.startRotation,
+                                                 g_cinematic.transitionTargetRotation, a);
+            cinematicSetWorldPose(g_cinematic.camera, pos, rot);
+        }
+
+        void cinematicBegin()
+        {
+            g_cinematic.active = true;
+            g_cinematic.paused = false;
+            g_cinematic.endReached = false;
+            g_cinematic.time = 0.0f;
+            g_cinematic.phaseTime = 0.0f;
+            g_cinematic.fadeAlpha = 0.0f;
+            g_cinematic.currentFadeColor = g_cinematic.fadeColor;
+            g_cinematic.camera = nullptr;
+            g_cinematic.cameraActive = false;
+            g_cinematic.cameraPoseOverridden = false;
+            g_cinematic.cameraOriginalSaved = false;
+            g_cinematic.hasStartPose = false;
+            if (g_cinematic.speed < 0.0f)
+                g_cinematic.speed = 1.0f;
+            for (auto &ev : g_cinematic.events)
+                ev.fired = false;
+
+            kWorld *world = g_boundWorld;
+            if (world && !g_cinematic.cameraUuid.empty())
+            {
+                for (kCamera *c : world->getCameras())
+                {
+                    if (c && c->getUuid() == g_cinematic.cameraUuid)
+                    {
+                        g_cinematic.camera = c;
+                        break;
+                    }
+                }
+                if (!g_cinematic.camera)
+                {
+                    std::string available;
+                    for (kCamera *c : world->getCameras())
+                    {
+                        if (!c) continue;
+                        if (!available.empty()) available += ", ";
+                        available += c->getUuid() + "=" + c->getName();
+                    }
+                    kScriptManager::handleScriptPrint(
+                        ("cinematic: camera " + g_cinematic.cameraUuid + " not found in world (" +
+                         std::to_string(world->getCameras().size()) + " cameras: " + available + ")").c_str());
+                }
+            }
+
+            // The editor Game panel registers its game camera; the standalone
+            // runtime falls back to the world's main camera.
+            kCamera *gameCam = g_cinematicGameCamera;
+            if (world)
+            {
+                if (!gameCam)
+                    gameCam = world->getMainCamera();
+                if (gameCam)
+                {
+                    bool found = false;
+                    for (kCamera *c : world->getCameras())
+                        if (c == gameCam) { found = true; break; }
+                    if (!found)
+                        gameCam = nullptr;
+                }
+            }
+            else
+                gameCam = nullptr;
+
+            if (g_cinematic.camera)
+            {
+                // Save the authored camera state before the tracks move it.
+                g_cinematic.cameraOriginalType = (int)g_cinematic.camera->getCameraType();
+                g_cinematic.cameraOriginalPosition = g_cinematic.camera->getPosition();
+                g_cinematic.cameraOriginalRotation = g_cinematic.camera->getRotation();
+                g_cinematic.cameraOriginalLookAt = g_cinematic.camera->getLookAt();
+                g_cinematic.cameraOriginalSaved = true;
+
+                if (gameCam && gameCam != g_cinematic.camera)
+                {
+                    g_cinematic.hasStartPose = true;
+                    g_cinematic.startPosition = gameCam->getGlobalPosition();
+                    g_cinematic.startRotation = cinematicOrientation(gameCam);
+                }
+            }
+
+            // Pose time 0 and capture the blend target pose.
+            cinematicApply(0.0f);
+            if (g_cinematic.camera && g_cinematic.hasStartPose)
+            {
+                g_cinematic.transitionTargetPosition = g_cinematic.camera->getGlobalPosition();
+                g_cinematic.transitionTargetRotation = cinematicOrientation(g_cinematic.camera);
+            }
+
+            const bool hasCamera = (g_cinematic.camera != nullptr);
+            const int type = g_cinematic.transitionType;
+            if (type == 0 || g_cinematic.transitionDuration <= 0.001f)
+            {
+                g_cinematic.phase = kCinematicPhase::Playing;
+                g_cinematic.cameraActive = hasCamera;
+                g_cinematic.cameraPoseOverridden = false;
+                return;
+            }
+
+            g_cinematic.phase = kCinematicPhase::TransitionIn;
+            if (type == 1)
+            {
+                // Fade: the game camera stays up while the screen fades out; the
+                // cinematic camera appears on the fade-in half.
+                g_cinematic.cameraActive = false;
+            }
+            else
+            {
+                // Blend / fade+blend: the cinematic camera is live immediately and
+                // blended from the game camera's pose.
+                g_cinematic.cameraActive = hasCamera;
+                if (hasCamera && g_cinematic.hasStartPose)
+                    cinematicSetWorldPose(g_cinematic.camera, g_cinematic.startPosition,
+                                          g_cinematic.startRotation);
+            }
+        }
+
+        void cinematicUpdateTransition(float dt)
+        {
+            g_cinematic.phaseTime += dt;
+            const float dur = std::max(g_cinematic.transitionDuration, 0.001f);
+            const float t = std::min(g_cinematic.phaseTime / dur, 1.0f);
+            const bool hasCamera = (g_cinematic.camera != nullptr);
+
+            switch (g_cinematic.transitionType)
+            {
+                case 1: // fade out, switch camera, fade in
+                    g_cinematic.fadeAlpha = 1.0f - std::fabs(2.0f * t - 1.0f);
+                    if (hasCamera && t >= 0.5f)
+                        g_cinematic.cameraActive = true;
+                    break;
+                case 2: // blend
+                    cinematicApplyCameraBlend(t);
+                    break;
+                case 3: // fade out (0..0.25), blend (0.25..0.75), fade in (0.75..1)
+                    if (t < 0.25f)
+                        g_cinematic.fadeAlpha = t / 0.25f;
+                    else if (t < 0.75f)
+                        g_cinematic.fadeAlpha = 1.0f;
+                    else
+                        g_cinematic.fadeAlpha = (1.0f - t) / 0.25f;
+                    if (t > 0.25f)
+                        cinematicApplyCameraBlend(std::min((t - 0.25f) / 0.5f, 1.0f));
+                    break;
+                default:
+                    break;
+            }
+
+            if (g_cinematic.phaseTime >= dur)
+            {
+                g_cinematic.fadeAlpha = 0.0f;
+                g_cinematic.cameraActive = hasCamera;
+                cinematicRestoreCameraType();
+                g_cinematic.phase = kCinematicPhase::Playing;
+                g_cinematic.phaseTime = 0.0f;
+            }
+        }
+
+        void cinematicReachEnd()
+        {
+            if (g_cinematic.endReached)
+                return;
+            g_cinematic.endReached = true;
+
+            if (g_cinematic.endMode == 1 && g_cinematic.endFade > 0.001f)
+            {
+                g_cinematic.phase = kCinematicPhase::Ending;
+                g_cinematic.phaseTime = 0.0f;
+                g_cinematic.paused = false;
+                g_cinematic.currentFadeColor = g_cinematic.endFadeColor;
+                g_cinematic.fadeAlpha = 0.0f;
+                return;
+            }
+
+            if (g_cinematic.endMode == 0)
+            {
+                // Hold on the final frame: keep the cinematic camera and pose.
+                g_cinematic.phase = kCinematicPhase::Held;
+                g_cinematic.paused = true;
+                g_cinematic.fadeAlpha = 0.0f;
+                g_cinematic.cameraActive = (g_cinematic.camera != nullptr);
+                return;
+            }
+
+            // Return to the game camera immediately.
+            cinematicRestoreCameraState();
+            g_cinematic.cameraActive = false;
+            g_cinematic.active = false;
+            g_cinematic.phase = kCinematicPhase::Inactive;
+            g_cinematic.fadeAlpha = 0.0f;
+        }
+
+        void cinematicUpdatePlaying(float dt)
+        {
+            const float duration = g_cinematic.duration;
+            if (!g_cinematic.paused)
+            {
+                g_cinematic.time += dt * g_cinematic.speed;
+                if (g_cinematic.time < 0.0f)
+                    g_cinematic.time = 0.0f;
+                if (duration > 0.0f && g_cinematic.time >= duration)
+                    g_cinematic.time = duration;
+                cinematicApply(g_cinematic.time);
+                cinematicFireEvents();
+            }
+            else
+            {
+                cinematicApply(g_cinematic.time);
+            }
+
+            if (duration > 0.0f && g_cinematic.time >= duration - 1e-5f)
+                cinematicReachEnd();
+        }
+
+        void cinematicUpdateEnding(float dt)
+        {
+            g_cinematic.phaseTime += dt;
+            const float fade = std::max(g_cinematic.endFade, 0.001f);
+            const float t = g_cinematic.phaseTime;
+            if (t < fade)
+            {
+                g_cinematic.fadeAlpha = t / fade;
+                g_cinematic.cameraActive = (g_cinematic.camera != nullptr);
+            }
+            else if (t < fade * 2.0f)
+            {
+                if (g_cinematic.cameraActive)
+                {
+                    cinematicRestoreCameraState();
+                    g_cinematic.cameraActive = false;
+                }
+                g_cinematic.fadeAlpha = 1.0f - (t - fade) / fade;
+            }
+            else
+            {
+                g_cinematic.fadeAlpha = 0.0f;
+                g_cinematic.cameraActive = false;
+                g_cinematic.active = false;
+                g_cinematic.phase = kCinematicPhase::Inactive;
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // Script-callable controls
+        // -------------------------------------------------------------------
 
         void scriptPlayCinematic(const kString &path)
         {
             if (path.empty())
                 return;
+            cinematicResetSession();
             cinematicLoad(path);
             if (!g_cinematic.loaded)
                 return;
-
-            g_cinematic.active = true;
-            g_cinematic.paused = false;
-            g_cinematic.time   = 0.0f;
-            if (g_cinematic.speed < 0.0f)
-                g_cinematic.speed = 1.0f;
-            cinematicApply(0.0f);
+            cinematicBegin();
         }
 
         void scriptPauseCinematic()
@@ -630,11 +1375,16 @@ namespace kemena
                 g_cinematic.paused = true;
         }
 
+        void scriptResumeCinematic()
+        {
+            if (g_cinematic.active && g_cinematic.phase != kCinematicPhase::Held)
+                g_cinematic.paused = false;
+        }
+
         void scriptStopCinematic()
         {
-            g_cinematic.active = false;
-            g_cinematic.paused = false;
-            g_cinematic.time   = 0.0f;
+            cinematicResetSession();
+            g_cinematic.time = 0.0f;
         }
 
         void scriptSetCinematicTime(float time)
@@ -646,7 +1396,31 @@ namespace kemena
             if (g_cinematic.duration > 0.0f && time > g_cinematic.duration)
                 time = g_cinematic.duration;
             g_cinematic.time = time;
-            cinematicApply(g_cinematic.time);
+
+            if (g_cinematic.active)
+            {
+                if (g_cinematic.phase == kCinematicPhase::Held)
+                {
+                    g_cinematic.phase = kCinematicPhase::Playing;
+                    g_cinematic.paused = false;
+                    g_cinematic.endReached = false;
+                }
+                else if (g_cinematic.phase == kCinematicPhase::Inactive)
+                {
+                    g_cinematic.phase = kCinematicPhase::Playing;
+                }
+                else if (g_cinematic.phase == kCinematicPhase::TransitionIn)
+                {
+                    // Seeking past the transition finishes it immediately.
+                    g_cinematic.phase = kCinematicPhase::Playing;
+                    g_cinematic.fadeAlpha = 0.0f;
+                    g_cinematic.cameraActive = (g_cinematic.camera != nullptr);
+                    cinematicRestoreCameraType();
+                }
+            }
+
+            cinematicRefreshEventFlags();
+            cinematicApply(time);
         }
 
         float scriptGetCinematicTime()
@@ -656,7 +1430,19 @@ namespace kemena
 
         bool scriptIsCinematicPlaying()
         {
-            return g_cinematic.active && !g_cinematic.paused;
+            return g_cinematic.active && !g_cinematic.paused &&
+                   (g_cinematic.phase == kCinematicPhase::TransitionIn ||
+                    g_cinematic.phase == kCinematicPhase::Playing);
+        }
+
+        bool scriptIsCinematicPaused()
+        {
+            return g_cinematic.active && g_cinematic.paused;
+        }
+
+        bool scriptIsCinematicEnded()
+        {
+            return g_cinematic.endReached;
         }
 
         void scriptSetCinematicSpeed(float speed)
@@ -667,6 +1453,16 @@ namespace kemena
         float scriptGetCinematicSpeed()
         {
             return g_cinematic.speed;
+        }
+
+        void scriptSetCinematicEndMode(int mode)
+        {
+            g_cinematic.endMode = mode != 0 ? 1 : 0;
+        }
+
+        int scriptGetCinematicEndMode()
+        {
+            return g_cinematic.endMode;
         }
     }
 
@@ -688,24 +1484,103 @@ namespace kemena
 
     void updateCinematicPlayback(float deltaTime)
     {
-        if (!g_cinematic.active || g_cinematic.paused)
+        if (!g_cinematic.active)
+            return;
+        if (g_cinematic.paused && g_cinematic.phase != kCinematicPhase::Ending)
             return;
 
-        g_cinematic.time += deltaTime * g_cinematic.speed;
-        if (g_cinematic.duration > 0.0f && g_cinematic.time >= g_cinematic.duration)
+        switch (g_cinematic.phase)
         {
-            // Cinematics play once; the player stops when it reaches the end.
-            g_cinematic.time   = g_cinematic.duration;
-            g_cinematic.active = false;
+            case kCinematicPhase::TransitionIn:
+                cinematicUpdateTransition(deltaTime);
+                break;
+            case kCinematicPhase::Playing:
+                cinematicUpdatePlaying(deltaTime);
+                break;
+            case kCinematicPhase::Ending:
+                cinematicUpdateEnding(deltaTime);
+                break;
+            default:
+                break;
         }
-        cinematicApply(g_cinematic.time);
     }
 
     void resetCinematicPlayback()
     {
-        g_cinematic.active = false;
-        g_cinematic.paused = false;
-        g_cinematic.time   = 0.0f;
+        cinematicResetSession();
+        g_cinematic.time = 0.0f;
+    }
+
+    // -----------------------------------------------------------------------
+    // Exported control API (editor MCP + engine integrations)
+    // -----------------------------------------------------------------------
+
+    void getCinematicStatus(kCinematicStatus &out)
+    {
+        out.loaded = g_cinematic.loaded;
+        out.active = g_cinematic.active;
+        out.paused = g_cinematic.paused;
+        out.endReached = g_cinematic.endReached;
+        out.phase = (int)g_cinematic.phase;
+        out.time = g_cinematic.time;
+        out.duration = g_cinematic.duration;
+        out.speed = g_cinematic.speed;
+        out.endMode = g_cinematic.endMode;
+        out.transitionType = g_cinematic.transitionType;
+        out.transitionDuration = g_cinematic.transitionDuration;
+        out.cameraActive = g_cinematic.cameraActive;
+        out.cameraUuid = g_cinematic.cameraUuid;
+        out.fadeAlpha = g_cinematic.fadeAlpha;
+        out.fadeColor = g_cinematic.currentFadeColor;
+    }
+
+    bool playCinematicFile(kWorld *world, const kString &path)
+    {
+        if (!world)
+            return false;
+        g_boundWorld = world;
+        scriptPlayCinematic(path);
+        return g_cinematic.active;
+    }
+
+    void pauseCinematicPlayback(bool paused)
+    {
+        if (!g_cinematic.active)
+            return;
+        if (!paused && g_cinematic.phase == kCinematicPhase::Held)
+            return;
+        g_cinematic.paused = paused;
+    }
+
+    void stopCinematicPlayback()
+    {
+        cinematicResetSession();
+        g_cinematic.time = 0.0f;
+    }
+
+    void seekCinematicPlayback(float time)
+    {
+        scriptSetCinematicTime(time);
+    }
+
+    void setCinematicPlaybackSpeed(float speed)
+    {
+        scriptSetCinematicSpeed(speed);
+    }
+
+    void setCinematicPlaybackEndMode(int mode)
+    {
+        g_cinematic.endMode = mode != 0 ? 1 : 0;
+    }
+
+    void setCinematicGameCamera(kCamera *camera)
+    {
+        g_cinematicGameCamera = camera;
+    }
+
+    void setCinematicBasePath(const kString &root)
+    {
+        g_cinematicBasePath = root;
     }
 
     void registerScriptBindings(kScriptManager *manager)
@@ -1070,6 +1945,16 @@ namespace kemena
                                       asFUNCTION(scriptSetCinematicSpeed), asCALL_CDECL); assert(r >= 0);
         r = e->RegisterGlobalFunction("float getCinematicSpeed()",
                                       asFUNCTION(scriptGetCinematicSpeed), asCALL_CDECL); assert(r >= 0);
+        r = e->RegisterGlobalFunction("void resumeCinematic()",
+                                      asFUNCTION(scriptResumeCinematic), asCALL_CDECL); assert(r >= 0);
+        r = e->RegisterGlobalFunction("bool isCinematicPaused()",
+                                      asFUNCTION(scriptIsCinematicPaused), asCALL_CDECL); assert(r >= 0);
+        r = e->RegisterGlobalFunction("bool isCinematicEnded()",
+                                      asFUNCTION(scriptIsCinematicEnded), asCALL_CDECL); assert(r >= 0);
+        r = e->RegisterGlobalFunction("void setCinematicEndMode(int)",
+                                      asFUNCTION(scriptSetCinematicEndMode), asCALL_CDECL); assert(r >= 0);
+        r = e->RegisterGlobalFunction("int getCinematicEndMode()",
+                                      asFUNCTION(scriptGetCinematicEndMode), asCALL_CDECL); assert(r >= 0);
 
         // --- Physics ----------------------------------------------------------
         r = e->RegisterGlobalFunction("void setPhysicsGravity(const kVec3 &in)",

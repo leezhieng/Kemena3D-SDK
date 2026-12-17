@@ -345,6 +345,8 @@ void main()
                 corners[idx++] = kVec3(pt / pt.w);
             }
 
+            // Bounding sphere for the depth range; the projection is fit to the
+            // slice's light-space box instead, filling the shadow map in both axes.
             kVec3 center(0.0f);
             for (int c = 0; c < 8; ++c) center += corners[c];
             center /= 8.0f;
@@ -353,19 +355,47 @@ void main()
                 radius = std::max(radius, glm::length(corners[c] - center));
             radius = std::ceil(radius * 16.0f) / 16.0f;
 
-            float texelsPerUnit = (float)shadowResolution / (2.0f * radius);
-            kMat4 snapView    = glm::scale(kMat4(1.0f), kVec3(texelsPerUnit)) *
-                                glm::lookAt(kVec3(0.0f), lightDir, up);
-            kMat4 snapViewInv = glm::inverse(snapView);
-            kVec4 cLS = snapView * kVec4(center, 1.0f);
-            cLS.x = std::floor(cLS.x);
-            cLS.y = std::floor(cLS.y);
-            center = kVec3(snapViewInv * cLS);
+            const int mapResolution = std::max(1, shadowResolution);
+            const kMat4 lightRot = glm::lookAt(kVec3(0.0f), lightDir, up);
+            const kMat4 lightRotInv = glm::inverse(lightRot);
+            float minX = 1e30f, maxX = -1e30f;
+            float minY = 1e30f, maxY = -1e30f;
+            for (int c = 0; c < 8; ++c)
+            {
+                const kVec3 pLS = kVec3(lightRot * kVec4(corners[c], 1.0f));
+                minX = std::min(minX, pLS.x);
+                maxX = std::max(maxX, pLS.x);
+                minY = std::min(minY, pLS.y);
+                maxY = std::max(maxY, pLS.y);
+            }
+
+            const float quantum = 1.0f / 16.0f;
+            float width = std::ceil(std::max(maxX - minX, quantum) / quantum) * quantum;
+            float height = std::ceil(std::max(maxY - minY, quantum) / quantum) * quantum;
+            const float resMargin = (mapResolution > 1)
+                ? (float)mapResolution / (float)(mapResolution - 1)
+                : 2.0f;
+            width *= resMargin;
+            height *= resMargin;
+
+            const float texelX = width / (float)mapResolution;
+            const float texelY = height / (float)mapResolution;
+            const float snappedX =
+                std::round(((minX + maxX) * 0.5f) / texelX) * texelX;
+            const float snappedY =
+                std::round(((minY + maxY) * 0.5f) / texelY) * texelY;
+
+            const kVec3 centerLS = kVec3(lightRot * kVec4(center, 1.0f));
+            const kVec3 boxCenterLS(snappedX, snappedY, centerLS.z);
+            const kVec3 boxCenter = kVec3(lightRotInv * kVec4(boxCenterLS, 1.0f));
 
             const float zExtent = radius * 6.0f;
-            kVec3 eye = center - lightDir * zExtent;
-            kMat4 lightView = glm::lookAt(eye, center, up);
-            kMat4 lightProj = glm::ortho(-radius, radius, -radius, radius, 0.0f, 2.0f * zExtent);
+            kVec3 eye = boxCenter - lightDir * zExtent;
+            kMat4 lightView = glm::lookAt(eye, boxCenter, up);
+            const float halfW = width * 0.5f;
+            const float halfH = height * 0.5f;
+            kMat4 lightProj = glm::ortho(-halfW, halfW, -halfH, halfH,
+                                         0.0f, 2.0f * zExtent);
             lightSpaceMatrices[cascade] = lightProj * lightView;
 
             driver->attachFBODepthTextureLayer(shadowFbo, shadowTexArray, cascade);

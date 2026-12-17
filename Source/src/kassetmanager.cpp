@@ -810,6 +810,7 @@ static bool readResourceFile(const kString &resourceName, std::vector<char> &out
 
             // Reserve space for vertices, normals, UVs, bone IDs, and weights
             newMesh->reserveSpace(mesh->mNumVertices);
+            const bool hasLightmapUV = mesh->HasTextureCoords(1);
 
             for (int i = 0; i < (int)mesh->mNumVertices; ++i)
             {
@@ -830,6 +831,11 @@ static bool readResourceFile(const kString &resourceName, std::vector<char> &out
                 else
                 {
                     newMesh->addUV(kVec2(0.0f, 0.0f));
+                }
+                if (hasLightmapUV)
+                {
+                    kVec2 lightUV = kAssimpInternal::toVec2(mesh->mTextureCoords[1][i]);
+                    newMesh->addLightmapUV(lightUV);
                 }
 
                 // Tangent and Bitangent

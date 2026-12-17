@@ -1,4 +1,5 @@
 #include "kmesh.h"
+#include "ktexture2d.h"
 
 #include <algorithm>
 
@@ -15,6 +16,12 @@ namespace kemena
 
     kMesh::~kMesh()
     {
+        if (lightmapTexture)
+        {
+            delete lightmapTexture;
+            lightmapTexture = nullptr;
+        }
+
         kDriver *driver = kDriver::getCurrent();
         if (driver == nullptr)
             return;
@@ -29,6 +36,8 @@ namespace kemena
             driver->deleteBuffer(vertexColorBuffer);
         if (uvBuffer)
             driver->deleteBuffer(uvBuffer);
+        if (lightmapUvBuffer)
+            driver->deleteBuffer(lightmapUvBuffer);
         if (normalBuffer)
             driver->deleteBuffer(normalBuffer);
         if (tangentBuffer)
@@ -139,6 +148,7 @@ namespace kemena
         vertices.reserve(vertexCount);
         normals.reserve(vertexCount);
         uvs.reserve(vertexCount);
+        lightmapUVs.reserve(vertexCount);
 
         // Reserve space for bone IDs and weights
         boneIDs.reserve(vertexCount);
@@ -201,6 +211,40 @@ namespace kemena
     std::vector<kVec2> kMesh::getUVs()
     {
         return uvs;
+    }
+
+    void kMesh::addLightmapUV(kVec2 uv)
+    {
+        lightmapUVs.push_back(uv);
+    }
+
+    std::vector<kVec2> kMesh::getLightmapUVs()
+    {
+        return lightmapUVs;
+    }
+
+    std::vector<kVec2> &kMesh::getLightmapUVsRef()
+    {
+        return lightmapUVs;
+    }
+
+    void kMesh::setLightmapTexture(kTexture2D *texture)
+    {
+        if (lightmapTexture == texture)
+            return;
+        delete lightmapTexture;
+        lightmapTexture = texture;
+    }
+
+    void kMesh::clearLightmap()
+    {
+        delete lightmapTexture;
+        lightmapTexture = nullptr;
+        lightmapFile.clear();
+        lightmapScale = 1.0f;
+        lightmapUVScale = kVec2(1.0f, 1.0f);
+        lightmapUVOffset = kVec2(0.0f, 0.0f);
+        lightmapUsePrimaryUV = false;
     }
 
     void kMesh::addVertexColor(kVec3 color)
@@ -530,6 +574,19 @@ namespace kemena
             }
         }
 
+        // Second (lightmap) UVs. Location 12 is used because instancing occupies
+        // 8..11 in the lit mesh shaders. (The engine's main lit shaders do not
+        // currently consume the morph-target streams at 8..15; lightmapped
+        // static meshes are not morph targets.) Upload the stream last so it
+        // wins if a mesh happens to have both.
+        if (!lightmapUVs.empty() && lightmapUVs.size() == vertices.size())
+        {
+            lightmapUvBuffer = driver->createBuffer();
+            driver->uploadVertexBuffer(lightmapUvBuffer, lightmapUVs.data(),
+                                       lightmapUVs.size() * sizeof(kVec2));
+            driver->setVertexAttribFloat(12, 2, sizeof(kVec2), 0);
+        }
+
         driver->unbindVertexArray();
 
         computeLocalAABB();
@@ -703,6 +760,14 @@ namespace kemena
         }
         if (!primitiveType.empty())
             data["primitive"] = primitiveType;
+        if (!lightmapFile.empty())
+        {
+            data["lightmap_file"] = lightmapFile;
+            data["lightmap_scale"] = lightmapScale;
+            data["lightmap_uv_scale"] = {lightmapUVScale.x, lightmapUVScale.y};
+            data["lightmap_uv_offset"] = {lightmapUVOffset.x, lightmapUVOffset.y};
+            data["lightmap_use_primary_uv"] = lightmapUsePrimaryUV;
+        }
         // Terrain tiles embed their metadata so loadObjectFromJson can
         // recreate the kTerrain object with the correct grid/data references.
         if (m_serializeType == "terrain")

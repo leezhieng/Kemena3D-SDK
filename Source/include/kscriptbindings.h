@@ -15,11 +15,13 @@
 #define KSCRIPTBINDINGS_H
 
 #include "kexport.h"
+#include "kdatatype.h"
 #include "kscriptmanager.h"
 
 namespace kemena
 {
     class kWorld;
+    class kCamera;
 
     /**
      * @brief Registers all host types and functions on @p manager's engine.
@@ -79,6 +81,77 @@ namespace kemena
      * running in the shared process-wide player.
      */
     KEMENA3D_API void resetCinematicPlayback();
+
+    /**
+     * @brief Live state of the process-wide cinematic player.
+     *
+     * Consumed by the editor Game panel and the standalone runtime to select
+     * the cinematic camera and draw fade-in/out overlays. The cinematic camera
+     * is only the render camera while @c cameraActive is true; the runtime
+     * restores the saved camera pose when playback returns to the game view.
+     */
+    struct kCinematicStatus
+    {
+        bool loaded = false;            ///< A .cinematic document is loaded.
+        bool active = false;            ///< Playback session running (including the held end frame).
+        bool paused = false;            ///< Playback time is frozen.
+        bool endReached = false;        ///< The last frame has been reached.
+        int phase = 0;                  ///< 0 inactive, 1 transition-in, 2 playing, 3 ending, 4 held.
+        float time = 0.0f;              ///< Playback time in seconds.
+        float duration = 0.0f;          ///< Document duration in seconds.
+        float speed = 1.0f;             ///< Playback speed multiplier.
+        int endMode = 0;                ///< 0 = hold final frame & camera, 1 = return to game camera.
+        int transitionType = 0;         ///< 0 cut, 1 fade, 2 blend, 3 fade + blend.
+        float transitionDuration = 0.0f;
+        bool cameraActive = false;      ///< The cinematic camera should be rendered.
+        kString cameraUuid;             ///< UUID of the cinematic camera (empty when not set).
+        float fadeAlpha = 0.0f;         ///< Screen fade overlay (0..1).
+        kVec3 fadeColor = {0.0f, 0.0f, 0.0f}; ///< Screen fade colour.
+    };
+
+    /** @brief Returns the cinematic player state (always succeeds). */
+    KEMENA3D_API void getCinematicStatus(kCinematicStatus &out);
+
+    /** @brief Loads and starts a .cinematic document in @p world from time 0. */
+    KEMENA3D_API bool playCinematicFile(kWorld *world, const kString &path);
+
+    /** @brief Freezes/unfreezes the active cinematic (no-op when not active). */
+    KEMENA3D_API void pauseCinematicPlayback(bool paused);
+
+    /** @brief Immediately ends the active cinematic and returns to the game camera. */
+    KEMENA3D_API void stopCinematicPlayback();
+
+    /** @brief Seeks the active cinematic, posing the scene at @p time (seconds). */
+    KEMENA3D_API void seekCinematicPlayback(float time);
+
+    /** @brief Sets playback speed (negative values clamp to 0). */
+    KEMENA3D_API void setCinematicPlaybackSpeed(float speed);
+
+    /**
+     * @brief Overrides the end behavior for the current/next playback.
+     * @param mode 0 = hold (pause on the final frame and stay on the cinematic
+     *             camera), 1 = end and return to the game camera.
+     */
+    KEMENA3D_API void setCinematicPlaybackEndMode(int mode);
+
+    /**
+     * @brief Tells the player which camera is the current game camera.
+     *
+     * The editor Game panel calls this so "blend" transitions start from the
+     * Game view's camera. The standalone runtime leaves it unset and the world's
+     * main camera is used instead.
+     */
+    KEMENA3D_API void setCinematicGameCamera(kCamera *camera);
+
+    /**
+     * @brief Sets the project root used to resolve relative .cinematic paths.
+     *
+     * The editor sets this to the project directory on project open. Paths such
+     * as "Assets/Animations/X.cinematic" are resolved against it; a leading
+     * "Assets/" is also stripped when reading through kFileSystem so published
+     * packages (whose root is the Assets folder) work too.
+     */
+    KEMENA3D_API void setCinematicBasePath(const kString &root);
 }
 
 #endif // KSCRIPTBINDINGS_H

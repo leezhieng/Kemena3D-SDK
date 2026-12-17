@@ -487,6 +487,17 @@ namespace kemena
          * @return GL texture id.
          */
         uint32_t createFBODepthTexture(int width, int height) override;
+        uint32_t createFBOColorTextureHDR(int width, int height) override;
+        void resizeFBOColorTextureHDR(uint32_t texId, int width, int height) override;
+        uint32_t createFBOColorTextureMSAAHDR(int samples, int width, int height) override;
+        void resizeFBOColorTextureMSAAHDR(uint32_t texId, int samples, int width, int height) override;
+        uint32_t createFBODepthStencilTexture(int width, int height) override;
+        void attachFBODepthStencilTexture(uint32_t fboId, uint32_t texId) override;
+        void resizeFBODepthStencilTexture(uint32_t texId, int width, int height) override;
+        void blitFramebufferDepth(int srcX0, int srcY0, int srcX1, int srcY1,
+                                  int dstX0, int dstY0, int dstX1, int dstY1) override;
+        void readFramebufferRGBA(uint32_t fboId, int width, int height,
+                                 std::vector<uint8_t> &out) override;
 
         /**
          * @brief Creates a layered depth texture array (e.g. for cascaded shadow maps).

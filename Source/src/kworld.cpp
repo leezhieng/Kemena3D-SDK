@@ -232,6 +232,18 @@ namespace kemena
             collectSubtree(child, out);
     }
 
+    // Particle emission reads getGlobalPosition()/getGlobalRotation(), which use
+    // the cached worldTransform. Refresh the object and its ancestors first so a
+    // transform edited this frame (or a freshly created/attached object) emits
+    // from the right place even if the scene has not been rendered yet.
+    static void refreshParticleObjectTransforms(kObject *object)
+    {
+        if (!object)
+            return;
+        refreshParticleObjectTransforms(object->getParent());
+        object->calculateModelMatrix();
+    }
+
     // Finds the first animator in an object's subtree. The editor attaches an
     // animator to the skinned (bone) meshes inside the animated object, so the
     // referenced object itself may not be the mesh that holds the kAnimator.
@@ -793,6 +805,7 @@ namespace kemena
             return;
 
         kParticleManager *pm = getParticleManager();
+        pm->setAssetManager(assetManager);
         if (!pm->isInitialized())
         {
             if (!pm->init())
@@ -805,11 +818,12 @@ namespace kemena
         // Register every particle descriptor from every object in every scene.
         for (kObject *obj : collectAllObjects())
         {
+            refreshParticleObjectTransforms(obj);
             for (kParticle &pdesc : obj->getParticles())
             {
                 if (!pdesc.isActive)
                     continue;
-                pm->addEmitter(pdesc, obj->getGlobalPosition());
+                pm->addEmitter(pdesc, obj->getGlobalPosition(), obj->getGlobalRotation(), obj->getGlobalScale());
             }
         }
 
@@ -821,12 +835,14 @@ namespace kemena
         if (!particlesRunning || !particleManager)
             return;
 
-        // Update emitter positions from their owning objects before stepping.
+        // Update emitter transforms from their owning objects before stepping.
         for (kObject *obj : collectAllObjects())
         {
+            refreshParticleObjectTransforms(obj);
             for (kParticle &pdesc : obj->getParticles())
             {
-                particleManager->setEmitterPosition(pdesc.uuid, obj->getGlobalPosition());
+                particleManager->setEmitterTransform(pdesc.uuid, obj->getGlobalPosition(),
+                                                     obj->getGlobalRotation(), obj->getGlobalScale());
             }
         }
 
@@ -957,6 +973,133 @@ namespace kemena
             cam->setFOV(obj.value("fov", 60.0f));
             cam->setNearClip(obj.value("near_clip", 0.1f));
             cam->setFarClip(obj.value("far_clip", 1000.0f));
+            if (obj.contains("screen_effects") && obj["screen_effects"].is_object())
+            {
+                const auto &fx = obj["screen_effects"];
+                kCamera::kScreenEffects effects;
+                effects.hdr = fx.value("hdr", false);
+                effects.exposure = fx.value("exposure", 1.0f);
+                effects.ssao = fx.value("ssao", false);
+                effects.ssaoRadius = fx.value("ssao_radius", 0.6f);
+                effects.ssaoIntensity = fx.value("ssao_intensity", 1.2f);
+                effects.ssr = fx.value("ssr", false);
+                effects.ssrMaxDistance = fx.value("ssr_max_distance", 25.0f);
+                effects.ssrSteps = fx.value("ssr_steps", 32);
+                effects.ssgi = fx.value("ssgi", false);
+                effects.ssgiRadius = fx.value("ssgi_radius", 2.0f);
+                effects.ssgiIntensity = fx.value("ssgi_intensity", 1.0f);
+                effects.ssaoResolution = fx.value("ssao_resolution", 1.0f);
+                effects.ssaoBlur = fx.value("ssao_blur", 1);
+                effects.ssgiResolution = fx.value("ssgi_resolution", 0.5f);
+                effects.ssgiBlur = fx.value("ssgi_blur", 1);
+                effects.ssgiRays = fx.value("ssgi_rays", 24);
+                effects.ssgiSteps = fx.value("ssgi_steps", 8);
+                effects.ssrResolution = fx.value("ssr_resolution", 1.0f);
+                effects.ssrBlur = fx.value("ssr_blur", 1);
+                effects.ssrIntensity = fx.value("ssr_intensity", 0.15f);
+                effects.ssrThickness = fx.value("ssr_thickness", 1.5f);
+                effects.ssrEdgeFade = fx.value("ssr_edge_fade", 0.05f);
+                effects.contactShadows = fx.value("contact_shadows", false);
+                effects.contactShadowDistance = fx.value("contact_shadow_distance", 0.4f);
+                effects.contactShadowIntensity = fx.value("contact_shadow_intensity", 0.5f);
+                effects.contactShadowThickness = fx.value("contact_shadow_thickness", 0.25f);
+                effects.contactShadowSteps = fx.value("contact_shadow_steps", 12);
+                effects.bloom = fx.value("bloom", false);
+                effects.bloomThreshold = fx.value("bloom_threshold", 0.8f);
+                effects.bloomIntensity = fx.value("bloom_intensity", 0.5f);
+                effects.bloomRadius = fx.value("bloom_radius", 2.0f);
+                effects.bloomResolution = fx.value("bloom_resolution", 0.5f);
+                effects.lensFlare = fx.value("lens_flare", false);
+                effects.lensFlareIntensity = fx.value("lens_flare_intensity", 0.4f);
+                effects.lensFlareGhosts = fx.value("lens_flare_ghosts", 4);
+                effects.lensFlareSpread = fx.value("lens_flare_spread", 1.0f);
+                effects.lensDirt = fx.value("lens_dirt", false);
+                effects.lensDirtIntensity = fx.value("lens_dirt_intensity", 0.5f);
+                effects.lensDirtScale = fx.value("lens_dirt_scale", 1.0f);
+                effects.waterDrops = fx.value("water_drops", false);
+                effects.waterDropIntensity = fx.value("water_drop_intensity", 1.0f);
+                effects.waterDropDensity = fx.value("water_drop_density", 1.0f);
+                effects.waterDropSpeed = fx.value("water_drop_speed", 1.0f);
+                effects.waterRain = fx.value("water_rain", 0.6f);
+                effects.depthOfField = fx.value("depth_of_field", false);
+                effects.dofFocusDistance = fx.value("dof_focus_distance", 8.0f);
+                effects.dofFocusRange = fx.value("dof_focus_range", 4.0f);
+                effects.dofIntensity = fx.value("dof_intensity", 12.0f);
+                effects.dofSamples = fx.value("dof_samples", 16);
+                effects.motionBlur = fx.value("motion_blur", false);
+                effects.motionBlurStrength = fx.value("motion_blur_strength", 1.0f);
+                effects.motionBlurSamples = fx.value("motion_blur_samples", 8);
+                effects.fogScattering = fx.value("fog_scattering", false);
+                effects.fogDensity = fx.value("fog_density", 0.02f);
+                effects.fogStart = fx.value("fog_start", 2.0f);
+                effects.fogIntensity = fx.value("fog_intensity", 0.6f);
+                effects.fogAnisotropy = fx.value("fog_anisotropy", 0.5f);
+                effects.fogSunStrength = fx.value("fog_sun_strength", 0.6f);
+                effects.refraction = fx.value("refraction", false);
+                effects.refractionStrength = fx.value("refraction_strength", 0.5f);
+                effects.refractionScale = fx.value("refraction_scale", 6.0f);
+                effects.refractionSpeed = fx.value("refraction_speed", 0.5f);
+                effects.subsurface = fx.value("subsurface", false);
+                effects.sssStrength = fx.value("sss_strength", 0.35f);
+                effects.sssRadius = fx.value("sss_radius", 8.0f);
+                effects.sssSamples = fx.value("sss_samples", 12);
+                effects.vignette = fx.value("vignette", false);
+                effects.vignetteStrength = fx.value("vignette_strength", 0.5f);
+                effects.vignetteRadius = fx.value("vignette_radius", 0.7f);
+                effects.vignetteSoftness = fx.value("vignette_softness", 0.3f);
+                effects.fisheye = fx.value("fisheye", false);
+                effects.fisheyeStrength = fx.value("fisheye_strength", 0.35f);
+                effects.fxaa = fx.value("fxaa", false);
+                effects.taa = fx.value("taa", false);
+                effects.taaBlend = fx.value("taa_blend", 0.85f);
+                effects.chromaticAberration = fx.value("chromatic_aberration", false);
+                effects.chromaticAberrationIntensity =
+                    fx.value("chromatic_aberration_intensity", 0.25f);
+                effects.filmGrain = fx.value("film_grain", false);
+                effects.filmGrainIntensity = fx.value("film_grain_intensity", 0.15f);
+                effects.filmGrainSize = fx.value("film_grain_size", 1.0f);
+                effects.filmGrainSpeed = fx.value("film_grain_speed", 1.0f);
+                effects.godRays = fx.value("god_rays", false);
+                effects.godRayIntensity = fx.value("god_ray_intensity", 0.2f);
+                effects.godRayThreshold = fx.value("god_ray_threshold", 0.9f);
+                effects.godRayDecay = fx.value("god_ray_decay", 0.95f);
+                effects.godRaySamples = fx.value("god_ray_samples", 24);
+                effects.godRayResolution = fx.value("god_ray_resolution", 0.5f);
+                effects.autoExposure = fx.value("auto_exposure", false);
+                effects.autoExposureKey = fx.value("auto_exposure_key", 0.18f);
+                effects.autoExposureMin = fx.value("auto_exposure_min", 0.1f);
+                effects.autoExposureMax = fx.value("auto_exposure_max", 8.0f);
+                effects.autoExposureSpeed = fx.value("auto_exposure_speed", 2.0f);
+                effects.toneMap = fx.value("tone_map", false);
+                effects.toneMapBrightness = fx.value("tone_map_brightness", 1.0f);
+                effects.toneMapContrast = fx.value("tone_map_contrast", 1.0f);
+                effects.toneMapSaturation = fx.value("tone_map_saturation", 1.0f);
+                effects.toneMapHue = fx.value("tone_map_hue", 0.0f);
+                effects.toneMapGamma = fx.value("tone_map_gamma", 1.0f);
+                effects.toneMapBlack = fx.value("tone_map_black", 0.0f);
+                effects.toneMapWhite = fx.value("tone_map_white", 1.0f);
+                if (fx.contains("tone_map_color") && fx["tone_map_color"].is_array() &&
+                    fx["tone_map_color"].size() >= 3)
+                {
+                    effects.toneMapColorR = fx["tone_map_color"][0].get<float>();
+                    effects.toneMapColorG = fx["tone_map_color"][1].get<float>();
+                    effects.toneMapColorB = fx["tone_map_color"][2].get<float>();
+                }                if (fx.contains("fog_color") && fx["fog_color"].is_array() &&
+                    fx["fog_color"].size() >= 3)
+                {
+                    effects.fogColorR = fx["fog_color"][0].get<float>();
+                    effects.fogColorG = fx["fog_color"][1].get<float>();
+                    effects.fogColorB = fx["fog_color"][2].get<float>();
+                }
+                if (fx.contains("sss_color") && fx["sss_color"].is_array() &&
+                    fx["sss_color"].size() >= 3)
+                {
+                    effects.sssColorR = fx["sss_color"][0].get<float>();
+                    effects.sssColorG = fx["sss_color"][1].get<float>();
+                    effects.sssColorB = fx["sss_color"][2].get<float>();
+                }
+                cam->setScreenEffects(effects);
+            }
             if (topLevel) scene->addObject(cam, uuid);
             else { cam->setUuid(uuid.empty() ? generateUuid() : uuid); cam->setParent(parent); }
             world->addCamera(cam, cam->getUuid());
@@ -1179,50 +1322,12 @@ namespace kemena
             for (const auto &pj : obj["particle"])
             {
                 kParticle p;
-                p.uuid           = pj.value("uuid", generateUuid());
-                p.name           = pj.value("name", std::string("Particle System"));
-                p.isActive       = pj.value("active", true);
-                p.looping        = pj.value("looping", true);
-                p.maxParticles   = pj.value("max_particles", 100);
-                p.emissionRate   = pj.value("emission_rate", 10.0f);
-                p.lifetime       = pj.value("lifetime", 2.0f);
-                p.gravityScale   = pj.value("gravity_scale", 1.0f);
-                p.startSpeed     = pj.value("start_speed", 1.0f);
-                p.sizeStart      = pj.value("size_start", 0.1f);
-                p.sizeEnd        = pj.value("size_end", 0.0f);
-                p.emissionShape  = (kParticle::EmissionShape)pj.value("emission_shape", 0);
-                p.texturePath    = pj.value("texture_path", std::string(""));
-
-                if (pj.contains("start_velocity") && pj["start_velocity"].is_object())
-                {
-                    const auto &sv = pj["start_velocity"];
-                    p.startVelocity = kVec3(sv.value("x", 0.0f), sv.value("y", 1.0f), sv.value("z", 0.0f));
-                }
-                if (pj.contains("velocity_variance") && pj["velocity_variance"].is_object())
-                {
-                    const auto &vv = pj["velocity_variance"];
-                    p.velocityVariance = kVec3(vv.value("x", 0.1f), vv.value("y", 0.1f), vv.value("z", 0.1f));
-                }
-                if (pj.contains("color_start") && pj["color_start"].is_object())
-                {
-                    const auto &cs = pj["color_start"];
-                    p.colorStart = kVec4(cs.value("r", 1.0f), cs.value("g", 1.0f), cs.value("b", 1.0f), cs.value("a", 1.0f));
-                }
-                if (pj.contains("color_end") && pj["color_end"].is_object())
-                {
-                    const auto &ce = pj["color_end"];
-                    p.colorEnd = kVec4(ce.value("r", 1.0f), ce.value("g", 1.0f), ce.value("b", 1.0f), ce.value("a", 0.0f));
-                }
-                if (pj.contains("shape_size") && pj["shape_size"].is_object())
-                {
-                    const auto &ss = pj["shape_size"];
-                    p.shapeSize = kVec3(ss.value("x", 0.5f), ss.value("y", 0.5f), ss.value("z", 0.5f));
-                }
-
+                p.fromJson(pj);
+                if (p.uuid.empty())
+                    p.uuid = generateUuid();
                 result->addParticle(p);
             }
         }
-
         // Children
         if (obj.contains("children") && obj["children"].is_array())
             for (const auto &child : obj["children"])

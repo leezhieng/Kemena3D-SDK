@@ -172,6 +172,15 @@ namespace kemena
     kMat4 kCamera::getProjectionMatrix()
     {
         kMat4 projection = glm::perspective(glm::radians(fov), aspectRatio, nearClip, farClip);
+        if (projectionJitter.x != 0.0f || projectionJitter.y != 0.0f)
+        {
+            // Sub-pixel temporal-AA jitter. Adding the offset to the clip-space
+            // translation shifts the projected image by the requested NDC amount.
+            kMat4 jitter(1.0f);
+            jitter[3][0] = projectionJitter.x;
+            jitter[3][1] = projectionJitter.y;
+            projection = jitter * projection;
+        }
         return projection;
     }
 
@@ -249,6 +258,110 @@ namespace kemena
         data["far_clip"]     = getFarClip();
         data["aspect_ratio"] = getAspectRatio();
         data["scene_uuid"]   = sceneUuid;
+        data["screen_effects"] = {
+            {"hdr", screenEffects.hdr},
+            {"exposure", screenEffects.exposure},
+            {"ssao", screenEffects.ssao},
+            {"ssao_radius", screenEffects.ssaoRadius},
+            {"ssao_intensity", screenEffects.ssaoIntensity},
+            {"ssr", screenEffects.ssr},
+            {"ssr_max_distance", screenEffects.ssrMaxDistance},
+            {"ssr_steps", screenEffects.ssrSteps},
+            {"ssgi", screenEffects.ssgi},
+            {"ssgi_radius", screenEffects.ssgiRadius},
+            {"ssgi_intensity", screenEffects.ssgiIntensity},
+            {"ssao_resolution", screenEffects.ssaoResolution},
+            {"ssao_blur", screenEffects.ssaoBlur},
+            {"ssgi_resolution", screenEffects.ssgiResolution},
+            {"ssgi_blur", screenEffects.ssgiBlur},
+            {"ssgi_rays", screenEffects.ssgiRays},
+            {"ssgi_steps", screenEffects.ssgiSteps},
+            {"ssr_resolution", screenEffects.ssrResolution},
+            {"ssr_blur", screenEffects.ssrBlur},
+            {"ssr_intensity", screenEffects.ssrIntensity},
+            {"ssr_thickness", screenEffects.ssrThickness},
+            {"ssr_edge_fade", screenEffects.ssrEdgeFade},
+            {"contact_shadows", screenEffects.contactShadows},
+            {"contact_shadow_distance", screenEffects.contactShadowDistance},
+            {"contact_shadow_intensity", screenEffects.contactShadowIntensity},
+            {"contact_shadow_thickness", screenEffects.contactShadowThickness},
+            {"contact_shadow_steps", screenEffects.contactShadowSteps},
+            {"bloom", screenEffects.bloom},
+            {"bloom_threshold", screenEffects.bloomThreshold},
+            {"bloom_intensity", screenEffects.bloomIntensity},
+            {"bloom_radius", screenEffects.bloomRadius},
+            {"bloom_resolution", screenEffects.bloomResolution},
+            {"lens_flare", screenEffects.lensFlare},
+            {"lens_flare_intensity", screenEffects.lensFlareIntensity},
+            {"lens_flare_ghosts", screenEffects.lensFlareGhosts},
+            {"lens_flare_spread", screenEffects.lensFlareSpread},
+            {"lens_dirt", screenEffects.lensDirt},
+            {"lens_dirt_intensity", screenEffects.lensDirtIntensity},
+            {"lens_dirt_scale", screenEffects.lensDirtScale},
+            {"water_drops", screenEffects.waterDrops},
+            {"water_drop_intensity", screenEffects.waterDropIntensity},
+            {"water_drop_density", screenEffects.waterDropDensity},
+            {"water_drop_speed", screenEffects.waterDropSpeed},
+            {"water_rain", screenEffects.waterRain},
+            {"depth_of_field", screenEffects.depthOfField},
+            {"dof_focus_distance", screenEffects.dofFocusDistance},
+            {"dof_focus_range", screenEffects.dofFocusRange},
+            {"dof_intensity", screenEffects.dofIntensity},
+            {"dof_samples", screenEffects.dofSamples},
+            {"motion_blur", screenEffects.motionBlur},
+            {"motion_blur_strength", screenEffects.motionBlurStrength},
+            {"motion_blur_samples", screenEffects.motionBlurSamples},
+            {"fog_scattering", screenEffects.fogScattering},
+            {"fog_density", screenEffects.fogDensity},
+            {"fog_start", screenEffects.fogStart},
+            {"fog_intensity", screenEffects.fogIntensity},
+            {"fog_anisotropy", screenEffects.fogAnisotropy},
+            {"fog_sun_strength", screenEffects.fogSunStrength},
+            {"fog_color", {screenEffects.fogColorR, screenEffects.fogColorG, screenEffects.fogColorB}},
+            {"refraction", screenEffects.refraction},
+            {"refraction_strength", screenEffects.refractionStrength},
+            {"refraction_scale", screenEffects.refractionScale},
+            {"refraction_speed", screenEffects.refractionSpeed},
+            {"subsurface", screenEffects.subsurface},
+            {"sss_strength", screenEffects.sssStrength},
+            {"sss_radius", screenEffects.sssRadius},
+            {"sss_samples", screenEffects.sssSamples},
+            {"sss_color", {screenEffects.sssColorR, screenEffects.sssColorG, screenEffects.sssColorB}},
+            {"vignette", screenEffects.vignette},
+            {"vignette_strength", screenEffects.vignetteStrength},
+            {"vignette_radius", screenEffects.vignetteRadius},
+            {"vignette_softness", screenEffects.vignetteSoftness},
+            {"fisheye", screenEffects.fisheye},
+            {"fisheye_strength", screenEffects.fisheyeStrength},
+            {"fxaa", screenEffects.fxaa},
+            {"taa", screenEffects.taa},
+            {"taa_blend", screenEffects.taaBlend},
+            {"chromatic_aberration", screenEffects.chromaticAberration},
+            {"chromatic_aberration_intensity", screenEffects.chromaticAberrationIntensity},
+            {"film_grain", screenEffects.filmGrain},
+            {"film_grain_intensity", screenEffects.filmGrainIntensity},
+            {"film_grain_size", screenEffects.filmGrainSize},
+            {"film_grain_speed", screenEffects.filmGrainSpeed},
+            {"god_rays", screenEffects.godRays},
+            {"god_ray_intensity", screenEffects.godRayIntensity},
+            {"god_ray_threshold", screenEffects.godRayThreshold},
+            {"god_ray_decay", screenEffects.godRayDecay},
+            {"god_ray_samples", screenEffects.godRaySamples},
+            {"god_ray_resolution", screenEffects.godRayResolution},
+            {"auto_exposure", screenEffects.autoExposure},
+            {"auto_exposure_key", screenEffects.autoExposureKey},
+            {"auto_exposure_min", screenEffects.autoExposureMin},
+            {"auto_exposure_max", screenEffects.autoExposureMax},
+            {"auto_exposure_speed", screenEffects.autoExposureSpeed},
+            {"tone_map", screenEffects.toneMap},
+            {"tone_map_brightness", screenEffects.toneMapBrightness},
+            {"tone_map_contrast", screenEffects.toneMapContrast},
+            {"tone_map_saturation", screenEffects.toneMapSaturation},
+            {"tone_map_hue", screenEffects.toneMapHue},
+            {"tone_map_gamma", screenEffects.toneMapGamma},
+            {"tone_map_black", screenEffects.toneMapBlack},
+            {"tone_map_white", screenEffects.toneMapWhite},
+            {"tone_map_color", {screenEffects.toneMapColorR, screenEffects.toneMapColorG, screenEffects.toneMapColorB}}};
         return data;
     }
 

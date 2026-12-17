@@ -201,6 +201,209 @@ namespace kemena
          */
         kShader *getScreenShader();
 
+        /** @brief Parameters for the optional screen-space post effects. */
+        struct kScreenPostSettings
+        {
+            bool ssao = false;            ///< Screen-space ambient occlusion.
+            bool ssr = false;             ///< Screen-space reflections.
+            bool ssgi = false;            ///< Screen-space diffuse global illumination.
+            bool hdr = false;             ///< HDR tone mapping (ACES) with exposure.
+            float exposure = 1.0f;        ///< HDR exposure multiplier.
+            float ssaoRadius = 0.6f;      ///< AO sampling radius (view units).
+            float ssaoIntensity = 1.2f;   ///< AO strength.
+            float ssrMaxDistance = 25.0f; ///< SSR ray length (view units).
+            int   ssrSteps = 32;          ///< SSR march steps.
+            float ssgiRadius = 2.0f;      ///< SSGI gather radius (view units).
+            float ssgiIntensity = 1.0f;   ///< SSGI strength.
+
+            // Per-effect target resolution (fraction of the screen; >1 = supersampling)
+            // and box-blur radius in target texels (0 = off, 1 = 3x3, ... 3 = 7x7).
+            float ssaoResolution = 1.0f;  ///< SSAO buffer resolution scale.
+            int   ssaoBlur = 1;           ///< SSAO box-blur radius (target texels).
+            float ssgiResolution = 0.5f;  ///< SSGI buffer resolution scale.
+            int   ssgiBlur = 1;           ///< SSGI box-blur radius (target texels).
+            int   ssgiRays = 24;          ///< SSGI hemisphere rays per pixel.
+            int   ssgiSteps = 8;          ///< SSGI march steps per ray.
+            float ssrResolution = 1.0f;   ///< SSR buffer resolution scale.
+            int   ssrBlur = 1;            ///< SSR box-blur radius (target texels).
+            float ssrIntensity = 0.15f;   ///< SSR fresnel blend strength.
+            float ssrThickness = 1.5f;    ///< Max view-space depth delta accepted as an SSR hit.
+            float ssrEdgeFade = 0.05f;    ///< Fade SSR out over this border width (UV units).
+
+            // ---- Screen-space contact shadows (directional, depth ray march) ----
+            bool  contactShadows = false;
+            float contactShadowDistance = 0.4f;    ///< World-space march length.
+            float contactShadowIntensity = 0.5f;   ///< Darkening strength (0..1).
+            float contactShadowThickness = 0.25f;  ///< Max depth delta accepted as an occluder.
+            int   contactShadowSteps = 12;
+
+            // ---- Bloom (separate bright-pass + separable blur) ----
+            bool  bloom = false;
+            float bloomThreshold = 0.8f;    ///< Scene luminance above which pixels glow.
+            float bloomIntensity = 0.5f;    ///< Additive bloom contribution.
+            float bloomRadius = 2.0f;       ///< Blur spread in bloom-target texels.
+            float bloomResolution = 0.5f;   ///< Bloom target resolution scale.
+
+            // ---- Lens flare (screen-space ghosts) ----
+            bool  lensFlare = false;
+            float lensFlareIntensity = 0.4f;
+            int   lensFlareGhosts = 4;
+            float lensFlareSpread = 1.0f;
+
+            // ---- Lens dirt (procedural mask modulated by bloom light) ----
+            bool  lensDirt = false;
+            float lensDirtIntensity = 0.5f;
+            float lensDirtScale = 1.0f;
+
+            // ---- Water drops / rain on the lens ----
+            bool  waterDrops = false;
+            float waterDropIntensity = 1.0f;   ///< Refraction / highlight strength.
+            float waterDropDensity = 1.0f;     ///< Coverage of droplets.
+            float waterDropSpeed = 1.0f;       ///< Fall speed multiplier.
+            float waterRain = 0.6f;            ///< Rain-streak amount.
+
+            // ---- Depth of field ----
+            bool  depthOfField = false;
+            float dofFocusDistance = 8.0f;  ///< Focus distance in view units.
+            float dofFocusRange = 4.0f;     ///< Sharp range around the focus distance.
+            float dofIntensity = 12.0f;     ///< Max blur radius in pixels at 1080p.
+            int   dofSamples = 16;
+
+            // ---- Camera-motion vector blur ----
+            bool  motionBlur = false;
+            float motionBlurStrength = 1.0f;
+            int   motionBlurSamples = 8;
+
+            // ---- Screen-space fog scattering ----
+            bool  fogScattering = false;
+            float fogDensity = 0.02f;       ///< Extinction per world unit.
+            float fogStart = 2.0f;          ///< Distance before fog starts.
+            float fogIntensity = 0.6f;      ///< Overall fog blend strength.
+            float fogAnisotropy = 0.5f;     ///< Henyey-Greenstein g (-0.9..0.9).
+            float fogSunStrength = 0.6f;    ///< Directional sun-scattering amount.
+            kVec3 fogColor = kVec3(0.65f, 0.72f, 0.82f); ///< Ambient fog colour.
+
+            // ---- Screen-space refraction (noise + depth-normal lensing) ----
+            bool  refraction = false;
+            float refractionStrength = 0.5f;
+            float refractionScale = 6.0f;
+            float refractionSpeed = 0.5f;
+
+            // ---- Screen-space subsurface scattering approximation ----
+            bool  subsurface = false;
+            float sssStrength = 0.35f;
+            float sssRadius = 8.0f;       ///< Scatter radius in pixels at 1080p.
+            int   sssSamples = 12;
+            kVec3 sssColor = kVec3(1.0f, 0.35f, 0.2f);
+
+            // ---- Lens vignette ----
+            bool  vignette = false;
+            float vignetteStrength = 0.5f;
+            float vignetteRadius = 0.7f;
+            float vignetteSoftness = 0.3f;
+
+            // ---- Fisheye / barrel lens distortion ----
+            bool  fisheye = false;
+            float fisheyeStrength = 0.35f;
+
+            // ---- Anti-aliasing ----
+            bool  fxaa = false;             ///< Final-pass FXAA.
+            bool  taa = false;              ///< Temporal AA with sub-pixel camera jitter.
+            float taaBlend = 0.85f;         ///< History weight for TAA resolve.
+
+            // ---- Chromatic aberration / film grain ----
+            bool  chromaticAberration = false;
+            float chromaticAberrationIntensity = 0.25f;
+            bool  filmGrain = false;
+            float filmGrainIntensity = 0.15f;
+            float filmGrainSize = 1.0f;
+            float filmGrainSpeed = 1.0f;
+
+            // ---- God rays (screen-space radial light shafts toward the sun) ----
+            bool  godRays = false;
+            float godRayIntensity = 0.2f;
+            float godRayThreshold = 0.9f;
+            float godRayDecay = 0.95f;
+            int   godRaySamples = 24;
+            float godRayResolution = 0.5f;
+
+            bool autoExposure = false;      ///< Adapt HDR exposure to scene luminance.
+            float autoExposureKey = 0.18f;  ///< Target middle-grey luminance.
+            float autoExposureMin = 0.1f;   ///< Minimum adapted exposure.
+            float autoExposureMax = 8.0f;   ///< Maximum adapted exposure.
+            float autoExposureSpeed = 2.0f; ///< Adaptation rate (per second).
+
+            bool toneMap = false;           ///< Tone mapping / colour grading.
+            float toneMapBrightness = 1.0f;
+            float toneMapContrast = 1.0f;
+            float toneMapSaturation = 1.0f;
+            float toneMapHue = 0.0f;        ///< Hue rotation in degrees.
+            float toneMapGamma = 1.0f;
+            float toneMapBlack = 0.0f;      ///< Level black point.
+            float toneMapWhite = 1.0f;      ///< Level white point.
+            float toneMapColorR = 1.0f;     ///< RGB tint multiplier.
+            float toneMapColorG = 1.0f;
+            float toneMapColorB = 1.0f;
+
+            bool anyEnabled() const
+            {
+                return ssao || ssr || ssgi || hdr || toneMap ||
+                       contactShadows || bloom || lensFlare || lensDirt || waterDrops ||
+                       depthOfField || motionBlur || fogScattering ||
+                       refraction || subsurface || vignette || fisheye ||
+                       fxaa || taa || chromaticAberration || filmGrain || godRays;
+            }
+        };
+
+        /**
+         * @brief Sets the shader used for the screen-space post pass.
+         * @param shader Shader sampling `screenTexture` + `depthTexture`; may be null.
+         */
+        void setScreenPostShader(kShader *shader);
+
+        /** @brief Returns the screen-space post shader. */
+        kShader *getScreenPostShader();
+
+        /** @brief Applies new screen-space post settings. */
+        void setScreenPostSettings(const kScreenPostSettings &settings);
+
+        /** @brief Returns the current screen-space post settings. */
+        const kScreenPostSettings &getScreenPostSettings() const;
+
+        /**
+         * @brief Draws a full-screen colour overlay over the final image.
+         *
+         * Used by the cinematic player for fade-in/fade-out transitions. The
+         * overlay is applied after tone mapping (display-referred). Setting the
+         * alpha to 0 disables it; the post pass then runs only when an effect
+         * in kScreenPostSettings is enabled.
+         *
+         * @param alpha 0..1 opacity (clamped).
+         * @param color Display-referred RGB colour of the overlay.
+         */
+        void setScreenFade(float alpha, kVec3 color);
+
+        /** @brief Current screen-fade opacity (0 when the overlay is off). */
+        float getScreenFadeAlpha() const { return screenFadeAlpha; }
+
+        /** @brief True when the post pass ran on the last frame. */
+        bool isScreenPostActive() const;
+
+        /** @brief Returns the resolved scene depth texture (0 when unsupported). */
+        uint32_t getFboDepthTexture();
+
+        /** @brief Saves the current screen-buffer image (post-processed) as a PNG. */
+        bool saveFboToPng(const kString &path, bool includePost = true);
+
+        /**
+         * @brief Runs the screen-space post pass into the post-process target.
+         *
+         * Call after all scene/overlay rendering for the frame (the editor calls it
+         * once the outline/debug overlays have been resolved). getFboTexture() then
+         * returns the processed image.
+         */
+        void renderScreenPost();
+
         /**
          * @brief Enables or disables shadow mapping.
          * @param newEnable        true to enable.
@@ -605,14 +808,16 @@ namespace kemena
          * Meshes whose (unskinned) world AABB lies fully outside the cascade's
          * light-space box are skipped, so a distant cascade never pays for
          * geometry it cannot capture ("Cascaded Shadow Maps", Microsoft DX
-         * article — cull objects outside the cascade).
+         * article — cull objects outside the cascade). The projection itself
+         * is rectangular and fitted to the cascade's light-space AABB.
          *
          * @param world            World containing the camera.
          * @param scene            Active scene.
          * @param rootNode         Current node to process.
          * @param lightSpaceMatrix Combined light projection*view matrix for this cascade.
          * @param lightView        View matrix of the light for this cascade (culling).
-         * @param lightRadius      Half-width/height of the light's ortho box (culling).
+         * @param lightRadius      Conservative half-width/height for culling the
+         *                         rectangular light-space box.
          * @param lightZExtent     Half-depth of the light's ortho box (culling).
          * @param deltaTime        Frame delta time in seconds.
          */
@@ -670,6 +875,69 @@ namespace kemena
         uint32_t quadVao = 0, quadVbo = 0, quadEbo = 0; ///< GPU buffers for the full-screen quad.
         uint32_t fbo = 0, fboTexColor = 0, rboDepth = 0; ///< Resolved single-sample FBO and its color/depth attachments.
         uint32_t fboMsaa = 0, fboTexColorMsaa = 0, rboDepthMsaa = 0; ///< Multisample FBO resolved into the single-sample FBO.
+        uint32_t fboTexDepth = 0;        ///< Resolved depth+stencil texture sampled by the post effects.
+        bool fboColorHDR = false;        ///< True when the screen buffers are RGBA16F.
+        uint32_t fboGI = 0, fboTexGI = 0;     ///< SSGI pass target.
+        int fboGIWidth = 0, fboGIHeight = 0;  ///< SSGI target dimensions.
+        uint32_t fboSSR = 0, fboTexSSR = 0;   ///< SSR pass target.
+        int fboSSRWidth = 0, fboSSRHeight = 0;///< SSR target dimensions.
+        uint32_t fboAO = 0, fboTexAO = 0;     ///< SSAO pass target.
+        int fboAOWidth = 0, fboAOHeight = 0;  ///< SSAO target dimensions.
+        uint32_t fboBloomA = 0, fboTexBloomA = 0; ///< Bloom target A (bright / final blur).
+        uint32_t fboBloomB = 0, fboTexBloomB = 0; ///< Bloom target B (horizontal blur).
+        int fboBloomAWidth = 0, fboBloomAHeight = 0; ///< Bloom target A dimensions.
+        int fboBloomBWidth = 0, fboBloomBHeight = 0; ///< Bloom target B dimensions.
+        uint32_t fboMotion = 0, fboTexMotion = 0; ///< Camera-motion-blur target.
+        int fboMotionWidth = 0, fboMotionHeight = 0; ///< Motion-blur target dimensions.
+        uint32_t fboGodRays = 0, fboTexGodRays = 0; ///< God-ray target (RGBA16F).
+        int fboGodRayWidth = 0, fboGodRayHeight = 0; ///< God-ray target dimensions.
+        uint32_t fboTAA[2] = {0, 0}, fboTexTAA[2] = {0, 0}; ///< TAA ping-pong targets (RGBA16F).
+        int fboTAAWidth = 0, fboTAAHeight = 0; ///< TAA target dimensions.
+        int taaHistoryIndex = 0;             ///< Index of the target holding the previous TAA frame.
+        bool taaHistoryValid = false;        ///< True once a TAA history frame exists.
+        uint32_t fboFXAA = 0, fboTexFXAA = 0; ///< FXAA output target.
+        int fboFXAAWidth = 0, fboFXAAHeight = 0; ///< FXAA target dimensions.
+        uint32_t fboFinal = 0, fboTexFinal = 0; ///< Final display-space target (CA/grain/copy).
+        int fboFinalWidth = 0, fboFinalHeight = 0; ///< Final target dimensions.
+        uint32_t fboPost = 0, fboTexPost = 0; ///< Post-process output FBO and colour texture.
+        int fboPostWidth = 0, fboPostHeight = 0; ///< Dimensions of the post-process target.
+        kShader *screenPostShader = nullptr;     ///< SSAO/SSR/SSGI post pass shader.
+        kScreenPostSettings screenPostSettings;  ///< Toggle + parameters for the post pass.
+        float screenFadeAlpha = 0.0f;            ///< Cinematic fade overlay opacity.
+        kVec3 screenFadeColor = kVec3(0.0f);     ///< Cinematic fade overlay colour.
+        bool screenPostActive = false;           ///< True when the post pass ran this frame.
+        uint32_t screenPostFinalFbo = 0;         ///< FBO returned by the post pass this frame.
+        uint32_t screenPostFinalTex = 0;         ///< Texture returned by the post pass this frame.
+        kCamera *screenPostCamera = nullptr;     ///< Camera of the last render() call.
+        float postAutoExposureCurrent = 1.0f;    ///< Smoothed HDR exposure used by the post pass.
+        float lastRenderDeltaTime = 0.016f;      ///< Last frame delta, for adaptation.
+        kMat4 lastPostViewMatrix = kMat4(1.0f);       ///< Previous post-pass camera view.
+        kMat4 lastPostProjectionMatrix = kMat4(1.0f); ///< Previous post-pass camera projection.
+        bool hasLastPostMatrices = false;             ///< True once a post pass stored matrices.
+        kVec3 screenPostSunDirection = kVec3(0.0f, -1.0f, 0.0f); ///< Light travel direction.
+        kVec3 screenPostSunColor = kVec3(1.0f, 1.0f, 1.0f);      ///< Sun diffuse * power.
+        float screenPostTime = 0.0f;                  ///< Accumulated time for animated lens effects.
+
+        // ---- Baked lighting probes (collected once per render()) ----
+        struct CachedLightProbe
+        {
+            kVec3 position = kVec3(0.0f);
+            kVec3 irradiance = kVec3(0.0f);
+            float influenceRadius = 0.0f;
+            uint32_t affectLayerMask = 0xFFFFFFFFu;
+        };
+        struct CachedReflectionProbe
+        {
+            kVec3 position = kVec3(0.0f);
+            uint32_t cubemapTexture = 0;
+            float influenceRadius = 0.0f;
+            uint32_t affectLayerMask = 0xFFFFFFFFu;
+        };
+        std::vector<CachedLightProbe> lightProbeCache;
+        std::vector<CachedReflectionProbe> reflectionProbeCache;
+
+        /** @brief Recursively collects active baked light/reflection probes. */
+        void collectLightingProbes(kObject *node, bool ancestorActive);
 
         int fboWidth = 0, fboHeight = 0; ///< Current screen-buffer FBO dimensions in pixels.
 
@@ -720,6 +988,12 @@ namespace kemena
         uint32_t  debugLineVao    = 0;       ///< Vertex array for debug line geometry.
         uint32_t  debugLineVbo    = 0;       ///< Vertex buffer for debug line geometry.
 
+        // Editor probe previews: shaded spheres using baked irradiance or cubemaps.
+        kShader  *probePreviewShader = nullptr;
+        uint32_t  probeSphereVao    = 0;
+        uint32_t  probeSphereVbo    = 0;
+        int       probeSphereVertexCount = 0;
+
         kRenderMode renderMode = kRenderMode::RENDER_MODE_FULL; ///< Active debug visualization mode.
 
         /// Editor-only gizmo icon billboards (camera/light/audio/decal). Off by
@@ -737,6 +1011,16 @@ namespace kemena
          */
         void renderSceneGraphDebug(kWorld *world, kScene *scene, kObject *rootNode,
                                    kShader *shader, bool wireframe);
+
+        /**
+         * @brief Draws shaded light/reflection probe previews as editor overlays.
+         *
+         * Light probes use their baked irradiance colour; reflection probes sample
+         * their baked cube map with a reflection vector. Unbaked probes fall back
+         * to a neutral tinted sphere. Influence-radius wireframes and probe-group
+         * boxes are drawn alongside the spheres.
+         */
+        void renderProbeGizmos(kWorld *world, kScene *scene);
 
         // Auto exposure
         bool enableAutoExposure = false; ///< True when automatic exposure adjustment is active.

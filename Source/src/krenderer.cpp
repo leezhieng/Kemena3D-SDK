@@ -16,8 +16,13 @@
 #endif
 #include "kphysicsobject.h"
 #include "kdecal.h"
+#include "klightingprobe.h"
+#include "ktexturecube.h"
 #include <functional>
 #include <fstream>
+#include <cstring>
+#include <cmath>
+#include "stb_image_write.h"
 
 namespace kemena
 {
@@ -224,6 +229,25 @@ namespace kemena
             }
         }
 
+        // Screen-space effect targets.
+        auto releaseEffectTarget = [&](uint32_t &fbo, uint32_t &tex)
+        {
+            if (fbo) { driver->deleteFramebuffer(fbo); fbo = 0; }
+            if (tex) { driver->deleteFBOTexture(tex); tex = 0; }
+        };
+        releaseEffectTarget(fboPost, fboTexPost);
+        releaseEffectTarget(fboAO, fboTexAO);
+        releaseEffectTarget(fboGI, fboTexGI);
+        releaseEffectTarget(fboSSR, fboTexSSR);
+        releaseEffectTarget(fboBloomA, fboTexBloomA);
+        releaseEffectTarget(fboBloomB, fboTexBloomB);
+        releaseEffectTarget(fboMotion, fboTexMotion);
+        releaseEffectTarget(fboGodRays, fboTexGodRays);
+        releaseEffectTarget(fboTAA[0], fboTexTAA[0]);
+        releaseEffectTarget(fboTAA[1], fboTexTAA[1]);
+        releaseEffectTarget(fboFXAA, fboTexFXAA);
+        releaseEffectTarget(fboFinal, fboTexFinal);
+
         if (outlineShader)
         {
             delete outlineShader;
@@ -271,6 +295,23 @@ namespace kemena
             driver->deleteBuffer(debugLineVbo);
             debugLineVbo = 0;
         }
+
+        if (probePreviewShader)
+        {
+            delete probePreviewShader;
+            probePreviewShader = nullptr;
+        }
+        if (probeSphereVao)
+        {
+            driver->deleteVertexArray(probeSphereVao);
+            probeSphereVao = 0;
+        }
+        if (probeSphereVbo)
+        {
+            driver->deleteBuffer(probeSphereVbo);
+            probeSphereVbo = 0;
+        }
+        probeSphereVertexCount = 0;
 
         // A driver supplied through initShared() is owned by another renderer and
         // backs a shared context, so it must not be destroyed or deleted here.
@@ -537,6 +578,38 @@ void main()
         else
             frameId++;
 
+        // Remember the camera so renderScreenPost() can reconstruct view space.
+        screenPostCamera = world != nullptr ? world->getMainCamera() : nullptr;
+        if (deltaTime > 0.0f)
+            lastRenderDeltaTime = deltaTime;
+
+        // Primary directional light, used by the post pass for contact shadows
+        // and screen-space fog scattering. The direction follows the same
+        // convention as the mesh shading path (direction the light travels).
+        screenPostSunDirection = kVec3(0.0f, -1.0f, 0.0f);
+        screenPostSunColor = kVec3(1.0f, 1.0f, 1.0f);
+        if (scene != nullptr)
+        {
+            for (kLight *light : scene->getLights())
+            {
+                if (light == nullptr || !light->getActive() ||
+                    light->getLightType() != LIGHT_TYPE_SUN)
+                    continue;
+                light->calculateModelMatrix();
+                screenPostSunDirection =
+                    glm::normalize(light->getGlobalRotation() * kVec3(0.0f, -1.0f, 0.0f));
+                screenPostSunColor = light->getDiffuseColor() * std::max(0.05f, light->getPower());
+                break;
+            }
+        }
+
+        // Collect baked probes once per scene render. They are queried while
+        // drawing meshes (nearest probe per mesh) and never own GPU resources.
+        lightProbeCache.clear();
+        reflectionProbeCache.clear();
+        if (scene != nullptr && scene->getRootNode() != nullptr)
+            collectLightingProbes(scene->getRootNode(), true);
+
         // Terrain sizes its own shadow map: the PCF kernel below is derived from
         // each tile's world size, so the texel density has to scale with the
         // terrain too instead of inheriting the scene's shadow_map_resolution.
@@ -626,9 +699,10 @@ void main()
                                 corners[idx++] = kVec3(pt / pt.w);
                             }
 
-                    // Bounding sphere of the slice — its radius is independent of
-                    // camera orientation, so the shadow box size stays constant
-                    // and the map doesn't shimmer as the camera rotates.
+                    // Bounding sphere of the slice. Its radius is used for the
+                    // depth range and culling; the projection below is fit to
+                    // the slice's light-space AABB instead of this sphere so the
+                    // shadow map is used edge-to-edge in both axes.
                     kVec3 center(0.0f);
                     for (int c = 0; c < 8; ++c)
                         center += corners[c];
@@ -638,24 +712,62 @@ void main()
                         radius = std::max(radius, glm::length(corners[c] - center));
                     radius = std::ceil(radius * 16.0f) / 16.0f; // quantise to steady it further
 
-                    // Texel-snap the sphere centre in light space to kill the
-                    // shimmer that otherwise appears as the camera translates.
+                    // Tight box fit in a world-anchored light-space frame. Using
+                    // a rotation-only light view here means the bounds below are
+                    // independent of the camera's world position. The box centre
+                    // is then snapped to the map's texel grid and moved to the
+                    // view's XY origin, so static geometry stays aligned to the
+                    // shadow-map texels as the camera translates.
                     const int mapResolution = getEffectiveShadowResolution();
-                    float texelsPerUnit = (float)mapResolution / (2.0f * radius);
-                    kMat4 snapView = glm::scale(kMat4(1.0f), kVec3(texelsPerUnit)) *
-                                     glm::lookAt(kVec3(0.0f), lightDir, up);
-                    kMat4 snapViewInv = glm::inverse(snapView);
-                    kVec4 cLS = snapView * kVec4(center, 1.0f);
-                    cLS.x = std::floor(cLS.x);
-                    cLS.y = std::floor(cLS.y);
-                    center = kVec3(snapViewInv * cLS);
+                    const kMat4 lightRot = glm::lookAt(kVec3(0.0f), lightDir, up);
+                    const kMat4 lightRotInv = glm::inverse(lightRot);
+                    float minX = 1e30f, maxX = -1e30f;
+                    float minY = 1e30f, maxY = -1e30f;
+                    for (int c = 0; c < 8; ++c)
+                    {
+                        const kVec3 pLS = kVec3(lightRot * kVec4(corners[c], 1.0f));
+                        minX = std::min(minX, pLS.x);
+                        maxX = std::max(maxX, pLS.x);
+                        minY = std::min(minY, pLS.y);
+                        maxY = std::max(maxY, pLS.y);
+                    }
+
+                    // Quantise the box size so the texel density stays steady as
+                    // the camera moves, then grow each axis by one shadow-map
+                    // texel. That margin guarantees the snapped box still
+                    // contains every corner of the slice.
+                    const float quantum = 1.0f / 16.0f;
+                    float width = std::ceil(std::max(maxX - minX, quantum) / quantum) * quantum;
+                    float height = std::ceil(std::max(maxY - minY, quantum) / quantum) * quantum;
+                    const float resMargin = (mapResolution > 1)
+                        ? (float)mapResolution / (float)(mapResolution - 1)
+                        : 2.0f;
+                    width *= resMargin;
+                    height *= resMargin;
+
+                    const float texelX = width / (float)std::max(1, mapResolution);
+                    const float texelY = height / (float)std::max(1, mapResolution);
+                    const float snappedX =
+                        std::round(((minX + maxX) * 0.5f) / texelX) * texelX;
+                    const float snappedY =
+                        std::round(((minY + maxY) * 0.5f) / texelY) * texelY;
+
+                    // Move the snapped XY centre to the light view's origin,
+                    // keeping the slice's depth centre from the sphere. The
+                    // sphere radius still covers the slice's depth extent.
+                    const kVec3 centerLS = kVec3(lightRot * kVec4(center, 1.0f));
+                    const kVec3 boxCenterLS(snappedX, snappedY, centerLS.z);
+                    const kVec3 boxCenter = kVec3(lightRotInv * kVec4(boxCenterLS, 1.0f));
 
                     // Pull the eye well back along the light so casters between the
                     // light and the slice are still captured.
                     const float zExtent = radius * 6.0f;
-                    kVec3 eye = center - lightDir * zExtent;
-                    kMat4 lightView = glm::lookAt(eye, center, up);
-                    kMat4 lightProj = glm::ortho(-radius, radius, -radius, radius, 0.0f, 2.0f * zExtent);
+                    kVec3 eye = boxCenter - lightDir * zExtent;
+                    kMat4 lightView = glm::lookAt(eye, boxCenter, up);
+                    const float halfW = width * 0.5f;
+                    const float halfH = height * 0.5f;
+                    kMat4 lightProj = glm::ortho(-halfW, halfW, -halfH, halfH,
+                                                 0.0f, 2.0f * zExtent);
                     lightSpaceMatrices[cascade] = lightProj * lightView;
 
                     // Render the scene depth into this cascade's array layer.
@@ -665,7 +777,7 @@ void main()
                     shadowShader->use();
                     renderSceneGraphShadow(world, scene, scene->getRootNode(),
                                            lightSpaceMatrices[cascade], lightView,
-                                           radius, zExtent, deltaTime);
+                                           std::max(halfW, halfH), zExtent, deltaTime);
                     shadowShader->unuse();
                 }
             }
@@ -777,6 +889,8 @@ void main()
                 renderMode == kRenderMode::RENDER_MODE_FULL_WIREFRAME)
             {
                 renderParticles(world);
+                if (editorGizmosEnabled)
+                    renderProbeGizmos(world, scene);
             }
 
             if (renderMode != kRenderMode::RENDER_MODE_FULL)
@@ -854,6 +968,8 @@ void main()
             driver->bindReadFramebuffer(fboMsaa);
             driver->bindDrawFramebuffer(fbo);
             driver->blitFramebufferColor(0, 0, fboWidth, fboHeight, 0, 0, fboWidth, fboHeight);
+            if (fboTexDepth != 0)
+                driver->blitFramebufferDepth(0, 0, fboWidth, fboHeight, 0, 0, fboWidth, fboHeight);
 
             // Render resolve texture to screen quad — skip when the output is
             // consumed as an ImGui image (e.g. editor viewports) rather than
@@ -915,7 +1031,7 @@ void main()
         {
             kMesh *mesh = static_cast<kMesh *>(node);
             if (mesh->getHardwareInstanced() && mesh->getLoaded() &&
-                mesh->getMaterial() != nullptr)
+                mesh->getMaterial() != nullptr && !mesh->hasLightmap())
             {
                 kString key = instancedGroupKey(mesh);
                 if (!key.empty())
@@ -926,6 +1042,39 @@ void main()
         std::vector<kObject *> children = node->getChildren();
         for (kObject *child : children)
             collectInstancedGroups(child);
+    }
+
+    void kRenderer::collectLightingProbes(kObject *node, bool ancestorActive)
+    {
+        if (node == nullptr)
+            return;
+
+        const bool active = ancestorActive && node->getActive();
+        if (!active)
+            return;
+
+        // Refresh this node's world transform before reading its position.
+        node->calculateModelMatrix();
+
+        if (kLightProbe *probe = dynamic_cast<kLightProbe *>(node))
+        {
+            if (probe->isBaked())
+                lightProbeCache.push_back({probe->getGlobalPosition(),
+                                           probe->getBakedIrradiance(),
+                                           probe->getInfluenceRadius(),
+                                           probe->getAffectLayerMask()});
+        }
+        else if (kReflectionProbe *reflection = dynamic_cast<kReflectionProbe *>(node))
+        {
+            if (kTextureCube *cube = reflection->getBakedCubemap())
+                reflectionProbeCache.push_back({reflection->getGlobalPosition(),
+                                                cube->getTextureID(),
+                                                reflection->getInfluenceRadius(),
+                                                reflection->getAffectLayerMask()});
+        }
+
+        for (kObject *child : node->getChildren())
+            collectLightingProbes(child, active);
     }
 
     void kRenderer::renderSceneGraph(kWorld *world, kScene *scene, kObject *currentNode, bool transparent, float deltaTime)
@@ -1100,10 +1249,79 @@ void main()
                     shader->setValue("pointLightNum", countPoint);
                     shader->setValue("spotLightNum", countSpot);
 
-                    // Scene ambient
-                    shader->setValue("sceneAmbient", scene->getAmbientLightColor());
-                    shader->setValue("skyboxAmbientEnabled", scene->getSkyboxAmbientEnabled());
-                    shader->setValue("skyboxAmbientStrength", scene->getSkyboxAmbientStrength());
+                    // Baked probes nearest this mesh. Light probes add indirect
+                    // diffuse light for meshes that are not using a baked
+                    // lightmap; reflection probes replace the skybox IBL
+                    // environment for PBR/Phong materials.
+                    const kVec3 meshCenter = currentMesh->getWorldAABB().center();
+                    const uint32_t meshLayers = currentMesh->getLayerMask();
+                    // A mesh is effectively static when it or an ancestor is
+                    // static. Baked lightmaps belong to that static hierarchy;
+                    // a dynamic object that still carries an old lightmap uses
+                    // real-time lighting and probes instead.
+                    bool effectivelyStatic = false;
+                    for (kObject *node = currentMesh; node != nullptr;
+                         node = node->getParent())
+                    {
+                        if (node->getStatic())
+                        {
+                            effectivelyStatic = true;
+                            break;
+                        }
+                    }
+                    const bool useMeshLightmap =
+                        currentMesh->hasLightmap() && effectivelyStatic &&
+                        !drawInstancedGroup;
+                    const CachedLightProbe *nearestLightProbe = nullptr;
+                    float nearestLightDistSq = 1e30f;
+                    if (!useMeshLightmap)
+                    {
+                        for (const CachedLightProbe &probe : lightProbeCache)
+                        {
+                            if ((probe.affectLayerMask & meshLayers) == 0u)
+                                continue;
+                            const kVec3 delta = probe.position - meshCenter;
+                            const float distSq = glm::dot(delta, delta);
+                            if (probe.influenceRadius > 0.0f &&
+                                distSq > probe.influenceRadius * probe.influenceRadius)
+                                continue;
+                            if (distSq < nearestLightDistSq)
+                            {
+                                nearestLightDistSq = distSq;
+                                nearestLightProbe = &probe;
+                            }
+                        }
+                    }
+                    const CachedReflectionProbe *nearestReflectionProbe = nullptr;
+                    float nearestReflectionDistSq = 1e30f;
+                    for (const CachedReflectionProbe &probe : reflectionProbeCache)
+                    {
+                        if ((probe.affectLayerMask & meshLayers) == 0u)
+                            continue;
+                        const kVec3 delta = probe.position - meshCenter;
+                        const float distSq = glm::dot(delta, delta);
+                        if (probe.influenceRadius > 0.0f &&
+                            distSq > probe.influenceRadius * probe.influenceRadius)
+                            continue;
+                        if (distSq < nearestReflectionDistSq)
+                        {
+                            nearestReflectionDistSq = distSq;
+                            nearestReflectionProbe = &probe;
+                        }
+                    }
+
+                    // Scene ambient (+ baked light-probe indirect diffuse).
+                    kVec3 sceneAmbient = scene->getAmbientLightColor();
+                    if (nearestLightProbe != nullptr)
+                        sceneAmbient += nearestLightProbe->irradiance;
+                    shader->setValue("sceneAmbient", sceneAmbient);
+                    const bool useReflectionProbe = nearestReflectionProbe != nullptr;
+                    shader->setValue("skyboxAmbientEnabled",
+                                     (scene->getSkyboxAmbientEnabled() || useReflectionProbe));
+                    float probeSkyStrength = scene->getSkyboxAmbientStrength();
+                    if (useReflectionProbe && probeSkyStrength <= 0.001f)
+                        probeSkyStrength = 1.0f;
+                    shader->setValue("skyboxAmbientStrength", probeSkyStrength);
 
                     // Reset texture-presence flags so a previous draw's
                     // material doesn't leak its has_X flags onto a mesh whose
@@ -1127,15 +1345,43 @@ void main()
                     const int shadowUnit = 8;
                     const int skyboxUnit = 9;
 
-                    // Bind skybox cubemap for IBL ambient
+                    // Bind the baked reflection probe when one is available;
+                    // otherwise fall back to the scene skybox cubemap.
                     kMaterial *skyboxMaterial = scene->getSkyboxMaterial();
                     bool skyboxBound = false;
-                    if (skyboxMaterial != nullptr && skyboxMaterial->getTextures().size() > 0 &&
+                    if (nearestReflectionProbe != nullptr)
+                    {
+                        driver->bindTextureCube(skyboxUnit, nearestReflectionProbe->cubemapTexture);
+                        shader->setValue("skyboxMap", skyboxUnit);
+                        skyboxBound = true;
+                    }
+                    else if (skyboxMaterial != nullptr && skyboxMaterial->getTextures().size() > 0 &&
                         skyboxMaterial->getTexture(0)->getType() == kTextureType::TEX_TYPE_CUBE)
                     {
                         driver->bindTextureCube(skyboxUnit, skyboxMaterial->getTexture(0)->getTextureID());
                         shader->setValue("skyboxMap", skyboxUnit);
                         skyboxBound = true;
+                    }
+
+                    // Baked lightmap for static meshes. Instanced groups draw
+                    // every instance with the group leader's material state, so
+                    // they deliberately stay on real-time lighting for now.
+                    const int lightmapUnit = 10;
+                    if (useMeshLightmap)
+                    {
+                        driver->bindTexture2D(lightmapUnit,
+                                              currentMesh->getLightmapTexture()->getTextureID());
+                        shader->setValue("lightmap", lightmapUnit);
+                        shader->setValue("hasLightmap", true);
+                        shader->setValue("lightmapScale", currentMesh->getLightmapScale());
+                        shader->setValue("lightmapUVScale", currentMesh->getLightmapUVScale());
+                        shader->setValue("lightmapUVOffset", currentMesh->getLightmapUVOffset());
+                        shader->setValue("lightmapUsePrimaryUV",
+                                         currentMesh->getLightmapUsePrimaryUV());
+                    }
+                    else
+                    {
+                        shader->setValue("hasLightmap", false);
                     }
 
                     // Cascaded shadow maps (single depth-texture array).
@@ -1293,6 +1539,7 @@ void main()
                     driver->unbindTexture2DArray(shadowUnit);
                     if (skyboxBound)
                         driver->unbindTextureCube(skyboxUnit);
+                    driver->unbindTexture2D(lightmapUnit);
 
                     shader->unuse();
                 }
@@ -1797,7 +2044,6 @@ void main()
                 }
             }
         }
-
     renderChildren:
         // Recurse children
         for (size_t i = 0; i < currentNode->getChildren().size(); ++i)
@@ -1969,7 +2215,12 @@ void main()
 
             // MSAA FBO
             fboMsaa = driver->createFramebuffer();
-            fboTexColorMsaa = driver->createFBOColorTextureMSAA(8, fboWidth, fboHeight);
+            // Prefer RGBA16F so HDR highlights survive the scene pass; fall back to
+            // the 8-bit target when the backend cannot provide one.
+            fboTexColorMsaa = driver->createFBOColorTextureMSAAHDR(8, fboWidth, fboHeight);
+            fboColorHDR = fboTexColorMsaa != 0;
+            if (!fboColorHDR)
+                fboTexColorMsaa = driver->createFBOColorTextureMSAA(8, fboWidth, fboHeight);
             driver->attachFBOColorTextureMSAA(fboMsaa, fboTexColorMsaa);
             rboDepthMsaa = driver->createRenderbuffer();
             driver->setupRenderbufferMSAA(rboDepthMsaa, 8, fboWidth, fboHeight);
@@ -1985,11 +2236,23 @@ void main()
 
             // Resolve FBO
             fbo = driver->createFramebuffer();
-            fboTexColor = driver->createFBOColorTexture(fboWidth, fboHeight);
+            fboTexColor = fboColorHDR
+                              ? driver->createFBOColorTextureHDR(fboWidth, fboHeight)
+                              : driver->createFBOColorTexture(fboWidth, fboHeight);
             driver->attachFBOColorTexture(fbo, fboTexColor);
-            rboDepth = driver->createRenderbuffer();
-            driver->setupRenderbuffer(rboDepth, fboWidth, fboHeight);
-            driver->attachRenderbufferDepthStencil(fbo, rboDepth);
+            // Prefer a depth texture so the screen-space effects can sample depth;
+            // fall back to a renderbuffer when the backend cannot provide one.
+            fboTexDepth = driver->createFBODepthStencilTexture(fboWidth, fboHeight);
+            if (fboTexDepth != 0)
+            {
+                driver->attachFBODepthStencilTexture(fbo, fboTexDepth);
+            }
+            else
+            {
+                rboDepth = driver->createRenderbuffer();
+                driver->setupRenderbuffer(rboDepth, fboWidth, fboHeight);
+                driver->attachRenderbufferDepthStencil(fbo, rboDepth);
+            }
             driver->bindFramebuffer(fbo);
             driver->setFramebufferDrawBuffer();
             if (!driver->isFramebufferComplete())
@@ -2252,7 +2515,10 @@ void main() {}
         driver->setMultisample(true);
 
         // Resize MSAA color texture and depth RBO
-        driver->resizeFBOColorTextureMSAA(fboTexColorMsaa, 8, newWidth, newHeight);
+        if (fboColorHDR)
+            driver->resizeFBOColorTextureMSAAHDR(fboTexColorMsaa, 8, newWidth, newHeight);
+        else
+            driver->resizeFBOColorTextureMSAA(fboTexColorMsaa, 8, newWidth, newHeight);
         driver->setupRenderbufferMSAA(rboDepthMsaa, 8, newWidth, newHeight);
 
         // Re-attach to MSAA FBO
@@ -2262,13 +2528,23 @@ void main() {}
         driver->setFramebufferDrawBuffer();
         driver->unbindFramebuffer();
 
-        // Resize resolve color texture and depth RBO
-        driver->resizeFBOColorTexture(fboTexColor, newWidth, newHeight);
-        driver->setupRenderbuffer(rboDepth, newWidth, newHeight);
+        // Resize resolve colour + depth textures (the depth texture matches the
+        // MSAA renderbuffer format so blitFramebufferDepth can resolve it).
+        if (fboColorHDR)
+            driver->resizeFBOColorTextureHDR(fboTexColor, newWidth, newHeight);
+        else
+            driver->resizeFBOColorTexture(fboTexColor, newWidth, newHeight);
+        if (fboTexDepth != 0)
+            driver->resizeFBODepthStencilTexture(fboTexDepth, newWidth, newHeight);
+        else
+            driver->setupRenderbuffer(rboDepth, newWidth, newHeight);
 
         // Re-attach to resolve FBO
         driver->attachFBOColorTexture(fbo, fboTexColor);
-        driver->attachRenderbufferDepthStencil(fbo, rboDepth);
+        if (fboTexDepth != 0)
+            driver->attachFBODepthStencilTexture(fbo, fboTexDepth);
+        else
+            driver->attachRenderbufferDepthStencil(fbo, rboDepth);
         driver->bindFramebuffer(fbo);
         driver->setFramebufferDrawBuffer();
         driver->unbindFramebuffer();
@@ -2279,7 +2555,639 @@ void main() {}
 
     uint32_t kRenderer::getFboTexture()
     {
-        return fboTexColor;
+        if (!screenPostActive)
+            return fboTexColor;
+        return screenPostFinalTex != 0 ? screenPostFinalTex : fboTexPost;
+    }
+
+    uint32_t kRenderer::getFboDepthTexture()
+    {
+        return fboTexDepth;
+    }
+
+    void kRenderer::setScreenPostShader(kShader *shader)
+    {
+        screenPostShader = shader;
+    }
+
+    kShader *kRenderer::getScreenPostShader()
+    {
+        return screenPostShader;
+    }
+
+    void kRenderer::setScreenPostSettings(const kScreenPostSettings &settings)
+    {
+        screenPostSettings = settings;
+    }
+
+    const kRenderer::kScreenPostSettings &kRenderer::getScreenPostSettings() const
+    {
+        return screenPostSettings;
+    }
+
+    void kRenderer::setScreenFade(float alpha, kVec3 color)
+    {
+        screenFadeAlpha = glm::clamp(alpha, 0.0f, 1.0f);
+        screenFadeColor = color;
+    }
+
+    bool kRenderer::isScreenPostActive() const
+    {
+        return screenPostActive;
+    }
+
+    void kRenderer::renderScreenPost()
+    {
+        screenPostActive = false;
+        screenPostFinalFbo = 0;
+        screenPostFinalTex = 0;
+
+        const bool postReady =
+            driver != nullptr && enableScreenBuffer && fboTexDepth != 0 &&
+            screenPostShader != nullptr &&
+            (screenPostSettings.anyEnabled() || screenFadeAlpha > 0.0001f) &&
+            screenPostCamera != nullptr && fboWidth > 0 && fboHeight > 0;
+
+        // TAA history is only meaningful while the temporal pipeline is running.
+        if (!postReady || !screenPostSettings.taa)
+            taaHistoryValid = false;
+
+        if (!postReady)
+            return;
+
+        screenPostTime += glm::clamp(lastRenderDeltaTime, 0.0f, 0.25f);
+
+        if (fboPost == 0)
+        {
+            fboPost = driver->createFramebuffer();
+            fboTexPost = driver->createFBOColorTexture(fboWidth, fboHeight);
+            driver->attachFBOColorTexture(fboPost, fboTexPost);
+            driver->bindFramebuffer(fboPost);
+            driver->setFramebufferDrawBuffer();
+            driver->unbindFramebuffer();
+        }
+        else if (fboPostWidth != fboWidth || fboPostHeight != fboHeight)
+        {
+            driver->resizeFBOColorTexture(fboTexPost, fboWidth, fboHeight);
+        }
+        fboPostWidth = fboWidth;
+        fboPostHeight = fboHeight;
+
+        // Camera matrices used by the new vector/depth-driven effects.
+        const kMat4 currentView = screenPostCamera->getViewMatrix();
+        const kMat4 currentProjection = screenPostCamera->getProjectionMatrix();
+        const kMat4 currentViewProjection = currentProjection * currentView;
+        const kMat4 previousViewProjection = hasLastPostMatrices
+                                                 ? lastPostProjectionMatrix * lastPostViewMatrix
+                                                 : currentViewProjection;
+        const kVec3 toSunWorld = glm::normalize(-screenPostSunDirection);
+        const kVec4 toSunView4 = currentView * kVec4(toSunWorld, 0.0f);
+        kVec3 toSunView(toSunView4.x, toSunView4.y, toSunView4.z);
+        if (glm::length(toSunView) > 1e-6f)
+            toSunView = glm::normalize(toSunView);
+        else
+            toSunView = kVec3(0.0f, 1.0f, 0.0f);
+
+        // Screen-space position of the primary directional light for god rays.
+        // Project a point far along the light direction; the sun is considered
+        // visible only when that point lands in front of the camera and inside
+        // the viewport.
+        kVec2 godRaySunUV(0.5f, 0.5f);
+        int godRaySunVisible = 0;
+        if (screenPostSettings.godRays)
+        {
+            const kVec3 sunWorld =
+                screenPostCamera->getGlobalPosition() +
+                toSunWorld * std::max(screenPostCamera->getFarClip() * 0.5f, 10.0f);
+            const kVec4 clip = currentProjection * (currentView * kVec4(sunWorld, 1.0f));
+            if (clip.w > 0.0001f)
+            {
+                const kVec2 sunUV(clip.x / clip.w * 0.5f + 0.5f,
+                                  clip.y / clip.w * 0.5f + 0.5f);
+                if (sunUV.x >= 0.0f && sunUV.x <= 1.0f &&
+                    sunUV.y >= 0.0f && sunUV.y <= 1.0f)
+                {
+                    godRaySunUV = sunUV;
+                    godRaySunVisible = 1;
+                }
+            }
+        }
+
+        // -----------------------------------------------------------------
+        // Per-effect pre-passes. Each renders at its own resolution scale
+        // (0.25..2.0 of the screen) into an RGBA16F target; the composite pass
+        // samples them with an optional box blur.
+        // -----------------------------------------------------------------
+        const float ssaoScale = glm::clamp(screenPostSettings.ssaoResolution, 0.25f, 2.0f);
+        const int aoWidth = std::max(1, (int)std::lround(fboWidth * ssaoScale));
+        const int aoHeight = std::max(1, (int)std::lround(fboHeight * ssaoScale));
+        const float ssgiScale = glm::clamp(screenPostSettings.ssgiResolution, 0.25f, 2.0f);
+        const int giWidth = std::max(1, (int)std::lround(fboWidth * ssgiScale));
+        const int giHeight = std::max(1, (int)std::lround(fboHeight * ssgiScale));
+        const float ssrScale = glm::clamp(screenPostSettings.ssrResolution, 0.25f, 2.0f);
+        const int ssrWidth = std::max(1, (int)std::lround(fboWidth * ssrScale));
+        const int ssrHeight = std::max(1, (int)std::lround(fboHeight * ssrScale));
+        const float bloomScale = glm::clamp(screenPostSettings.bloomResolution, 0.25f, 1.0f);
+        const int bloomWidth = std::max(1, (int)std::lround(fboWidth * bloomScale));
+        const int bloomHeight = std::max(1, (int)std::lround(fboHeight * bloomScale));
+        const float godRayScale = glm::clamp(screenPostSettings.godRayResolution, 0.25f, 1.0f);
+        const int godRayWidth = std::max(1, (int)std::lround(fboWidth * godRayScale));
+        const int godRayHeight = std::max(1, (int)std::lround(fboHeight * godRayScale));
+        const bool needBloom = screenPostSettings.bloom || screenPostSettings.lensFlare ||
+                               screenPostSettings.lensDirt;
+
+        auto ensureTarget = [&](uint32_t &fbo, uint32_t &tex, int &width, int &height,
+                                int newWidth, int newHeight)
+        {
+            if (fbo == 0)
+            {
+                fbo = driver->createFramebuffer();
+                tex = driver->createFBOColorTextureHDR(newWidth, newHeight);
+                driver->attachFBOColorTexture(fbo, tex);
+                driver->bindFramebuffer(fbo);
+                driver->setFramebufferDrawBuffer();
+            }
+            else if (width != newWidth || height != newHeight)
+            {
+                driver->resizeFBOColorTextureHDR(tex, newWidth, newHeight);
+            }
+            width = newWidth;
+            height = newHeight;
+        };
+
+        auto ensureTargetLDR = [&](uint32_t &fbo, uint32_t &tex, int &width, int &height,
+                                   int newWidth, int newHeight)
+        {
+            if (fbo == 0)
+            {
+                fbo = driver->createFramebuffer();
+                tex = driver->createFBOColorTexture(newWidth, newHeight);
+                driver->attachFBOColorTexture(fbo, tex);
+                driver->bindFramebuffer(fbo);
+                driver->setFramebufferDrawBuffer();
+            }
+            else if (width != newWidth || height != newHeight)
+            {
+                driver->resizeFBOColorTexture(tex, newWidth, newHeight);
+            }
+            width = newWidth;
+            height = newHeight;
+        };
+
+        auto ensureTAATargets = [&]()
+        {
+            if (fboTAA[0] == 0 || fboTAA[1] == 0 ||
+                fboTAAWidth != fboWidth || fboTAAHeight != fboHeight)
+            {
+                for (int i = 0; i < 2; ++i)
+                {
+                    if (fboTAA[i] == 0)
+                    {
+                        fboTAA[i] = driver->createFramebuffer();
+                        fboTexTAA[i] = driver->createFBOColorTextureHDR(fboWidth, fboHeight);
+                        driver->attachFBOColorTexture(fboTAA[i], fboTexTAA[i]);
+                        driver->bindFramebuffer(fboTAA[i]);
+                        driver->setFramebufferDrawBuffer();
+                    }
+                    else
+                    {
+                        driver->resizeFBOColorTextureHDR(fboTexTAA[i], fboWidth, fboHeight);
+                    }
+                }
+                fboTAAWidth = fboWidth;
+                fboTAAHeight = fboHeight;
+                taaHistoryValid = false;
+            }
+        };
+
+        auto beginEffectPass = [&](uint32_t &fbo, uint32_t &tex, int &width, int &height,
+                                   int newWidth, int newHeight, int mode)
+        {
+            ensureTarget(fbo, tex, width, height, newWidth, newHeight);
+            driver->bindFramebuffer(fbo);
+            driver->setViewport(0, 0, newWidth, newHeight);
+            driver->setDepthTest(false);
+            screenPostShader->use();
+            driver->bindTexture2D(0, fboTexColor);
+            driver->bindTexture2D(1, fboTexDepth);
+            screenPostShader->setValue("screenTexture", 0);
+            screenPostShader->setValue("depthTexture", 1);
+            screenPostShader->setValue("postMode", mode);
+            const kMat4 effectProjection = screenPostCamera->getProjectionMatrix();
+            screenPostShader->setValue("projectionMatrix", effectProjection);
+            screenPostShader->setValue("inverseProjection", glm::inverse(effectProjection));
+            screenPostShader->setValue("cameraPosition", screenPostCamera->getGlobalPosition());
+            screenPostShader->setValue("resolution", kVec2((float)newWidth, (float)newHeight));
+            screenPostShader->setValue("nearPlane", screenPostCamera->getNearClip());
+            screenPostShader->setValue("farPlane", screenPostCamera->getFarClip());
+            screenPostShader->setValue("viewMatrix", currentView);
+            screenPostShader->setValue("inverseView", glm::inverse(currentView));
+            screenPostShader->setValue("previousViewProjection", previousViewProjection);
+            screenPostShader->setValue("sunDirection", screenPostSunDirection);
+            screenPostShader->setValue("sunColor", screenPostSunColor);
+            screenPostShader->setValue("contactShadowLightDir", toSunView);
+            screenPostShader->setValue("screenTime", screenPostTime);
+        };
+
+        if (screenPostSettings.ssao)
+        {
+            beginEffectPass(fboAO, fboTexAO, fboAOWidth, fboAOHeight,
+                            aoWidth, aoHeight, /*mode*/ 3);
+            screenPostShader->setValue("ssaoRadius", screenPostSettings.ssaoRadius);
+            screenPostShader->setValue("ssaoIntensity", screenPostSettings.ssaoIntensity);
+            driver->drawIndexed(quadVao, 6);
+        }
+
+        if (screenPostSettings.ssgi)
+        {
+            beginEffectPass(fboGI, fboTexGI, fboGIWidth, fboGIHeight,
+                            giWidth, giHeight, /*mode*/ 1);
+            screenPostShader->setValue("ssgiRadius", screenPostSettings.ssgiRadius);
+            screenPostShader->setValue("ssgiIntensity", screenPostSettings.ssgiIntensity);
+            screenPostShader->setValue("ssgiRays", std::max(1, screenPostSettings.ssgiRays));
+            screenPostShader->setValue("ssgiSteps", std::max(1, screenPostSettings.ssgiSteps));
+            driver->drawIndexed(quadVao, 6);
+        }
+
+        if (screenPostSettings.ssr)
+        {
+            beginEffectPass(fboSSR, fboTexSSR, fboSSRWidth, fboSSRHeight,
+                            ssrWidth, ssrHeight, /*mode*/ 2);
+            screenPostShader->setValue("ssrMaxDistance", screenPostSettings.ssrMaxDistance);
+            screenPostShader->setValue("ssrSteps", screenPostSettings.ssrSteps);
+            screenPostShader->setValue("ssrIntensity", screenPostSettings.ssrIntensity);
+            screenPostShader->setValue("ssrThickness", screenPostSettings.ssrThickness);
+            driver->drawIndexed(quadVao, 6);
+        }
+
+        // Camera-motion vector blur pass (writes the colour used by the composite).
+        if (screenPostSettings.motionBlur)
+        {
+            beginEffectPass(fboMotion, fboTexMotion, fboMotionWidth, fboMotionHeight,
+                            fboWidth, fboHeight, /*mode*/ 7);
+            screenPostShader->setValue("motionBlurStrength", screenPostSettings.motionBlurStrength);
+            screenPostShader->setValue("motionBlurSamples", std::max(1, std::min(screenPostSettings.motionBlurSamples, 16)));
+            driver->drawIndexed(quadVao, 6);
+        }
+
+        // Screen-space god rays: radial gathering toward the projected sun.
+        if (screenPostSettings.godRays)
+        {
+            beginEffectPass(fboGodRays, fboTexGodRays, fboGodRayWidth, fboGodRayHeight,
+                            godRayWidth, godRayHeight, /*mode*/ 8);
+            screenPostShader->setValue("godRaySunUV", godRaySunUV);
+            screenPostShader->setValue("godRaySunVisible", godRaySunVisible);
+            screenPostShader->setValue("godRayThreshold", screenPostSettings.godRayThreshold);
+            screenPostShader->setValue("godRaySamples",
+                                       std::max(1, std::min(screenPostSettings.godRaySamples, 64)));
+            screenPostShader->setValue("godRayDecay",
+                                       glm::clamp(screenPostSettings.godRayDecay, 0.0f, 1.0f));
+            driver->drawIndexed(quadVao, 6);
+        }
+
+        const uint32_t colorBaseTexture = screenPostSettings.motionBlur ? fboTexMotion : fboTexColor;
+
+        // Bloom chain: bright-pass -> horizontal blur -> vertical blur, all at
+        // the bloom resolution. Lens flare and lens dirt reuse this bright buffer.
+        if (needBloom)
+        {
+            auto beginBloomPass = [&](uint32_t fbo, uint32_t &tex, int &width, int &height,
+                                      int newWidth, int newHeight, uint32_t sourceTexture,
+                                      int mode, float sourceWidth, float sourceHeight, float radius)
+            {
+                ensureTarget(fbo, tex, width, height, newWidth, newHeight);
+                driver->bindFramebuffer(fbo);
+                driver->setViewport(0, 0, newWidth, newHeight);
+                driver->setDepthTest(false);
+                screenPostShader->use();
+                driver->bindTexture2D(0, sourceTexture);
+                screenPostShader->setValue("screenTexture", 0);
+                screenPostShader->setValue("postMode", mode);
+                screenPostShader->setValue("resolution", kVec2((float)newWidth, (float)newHeight));
+                screenPostShader->setValue("bloomSourceTexel",
+                                           kVec2(1.0f / std::max(sourceWidth, 1.0f),
+                                                 1.0f / std::max(sourceHeight, 1.0f)));
+                screenPostShader->setValue("bloomRadius", radius);
+                screenPostShader->setValue("bloomThreshold", screenPostSettings.bloomThreshold);
+                driver->drawIndexed(quadVao, 6);
+            };
+
+            beginBloomPass(fboBloomA, fboTexBloomA, fboBloomAWidth, fboBloomAHeight,
+                           bloomWidth, bloomHeight, colorBaseTexture, /*mode*/ 4,
+                           (float)fboWidth, (float)fboHeight, 0.0f);
+            beginBloomPass(fboBloomB, fboTexBloomB, fboBloomBWidth, fboBloomBHeight,
+                           bloomWidth, bloomHeight, fboTexBloomA, /*mode*/ 5,
+                           (float)bloomWidth, (float)bloomHeight, screenPostSettings.bloomRadius);
+            beginBloomPass(fboBloomA, fboTexBloomA, fboBloomAWidth, fboBloomAHeight,
+                           bloomWidth, bloomHeight, fboTexBloomB, /*mode*/ 6,
+                           (float)bloomWidth, (float)bloomHeight, screenPostSettings.bloomRadius);
+        }
+
+        driver->bindFramebuffer(fboPost);
+        driver->setViewport(0, 0, fboWidth, fboHeight);
+        driver->setDepthTest(false);
+
+        screenPostShader->use();
+        driver->bindTexture2D(0, colorBaseTexture);
+        driver->bindTexture2D(1, fboTexDepth);
+        screenPostShader->setValue("screenTexture", 0);
+        screenPostShader->setValue("depthTexture", 1);
+
+        kMat4 projection = currentProjection;
+        screenPostShader->setValue("projectionMatrix", projection);
+        screenPostShader->setValue("inverseProjection", glm::inverse(projection));
+        screenPostShader->setValue("cameraPosition", screenPostCamera->getGlobalPosition());
+        screenPostShader->setValue("resolution", kVec2((float)fboWidth, (float)fboHeight));
+        screenPostShader->setValue("nearPlane", screenPostCamera->getNearClip());
+        screenPostShader->setValue("farPlane", screenPostCamera->getFarClip());
+        screenPostShader->setValue("postMode", 0);
+        screenPostShader->setValue("viewMatrix", currentView);
+        screenPostShader->setValue("inverseView", glm::inverse(currentView));
+        screenPostShader->setValue("previousViewProjection", previousViewProjection);
+        screenPostShader->setValue("sunDirection", screenPostSunDirection);
+        screenPostShader->setValue("sunColor", screenPostSunColor);
+        screenPostShader->setValue("contactShadowLightDir", toSunView);
+        screenPostShader->setValue("screenTime", screenPostTime);
+
+        if (fboTexGI != 0)
+        {
+            driver->bindTexture2D(2, fboTexGI);
+            screenPostShader->setValue("giTexture", 2);
+            screenPostShader->setValue("giResolution",
+                kVec2((float)std::max(fboGIWidth, 1), (float)std::max(fboGIHeight, 1)));
+        }
+        if (fboTexSSR != 0)
+        {
+            driver->bindTexture2D(3, fboTexSSR);
+            screenPostShader->setValue("ssrTexture", 3);
+            screenPostShader->setValue("ssrBufferResolution",
+                kVec2((float)std::max(fboSSRWidth, 1), (float)std::max(fboSSRHeight, 1)));
+        }
+        if (fboTexAO != 0)
+        {
+            driver->bindTexture2D(4, fboTexAO);
+            screenPostShader->setValue("aoTexture", 4);
+            screenPostShader->setValue("aoBufferResolution",
+                kVec2((float)std::max(fboAOWidth, 1), (float)std::max(fboAOHeight, 1)));
+        }
+
+        // Bloom / lens buffer (unit 5).
+        driver->bindTexture2D(5, (needBloom && fboTexBloomA != 0) ? fboTexBloomA : fboTexColor);
+        screenPostShader->setValue("bloomTexture", 5);
+        screenPostShader->setValue("enableBloom", screenPostSettings.bloom ? 1 : 0);
+        screenPostShader->setValue("bloomIntensity", screenPostSettings.bloomIntensity);
+        screenPostShader->setValue("enableLensFlare", screenPostSettings.lensFlare ? 1 : 0);
+        screenPostShader->setValue("lensFlareIntensity", screenPostSettings.lensFlareIntensity);
+        screenPostShader->setValue("lensFlareGhosts", std::max(1, screenPostSettings.lensFlareGhosts));
+        screenPostShader->setValue("lensFlareSpread", screenPostSettings.lensFlareSpread);
+        screenPostShader->setValue("enableLensDirt", screenPostSettings.lensDirt ? 1 : 0);
+        screenPostShader->setValue("lensDirtIntensity", screenPostSettings.lensDirtIntensity);
+        screenPostShader->setValue("lensDirtScale", screenPostSettings.lensDirtScale);
+
+        // God-ray buffer (unit 7). Fall back to the scene colour when disabled
+        // so the sampler always has a valid binding.
+        driver->bindTexture2D(7, (screenPostSettings.godRays && fboTexGodRays != 0)
+                                    ? fboTexGodRays : fboTexColor);
+        screenPostShader->setValue("godRayTexture", 7);
+        screenPostShader->setValue("enableGodRays", screenPostSettings.godRays ? 1 : 0);
+        screenPostShader->setValue("godRayIntensity", screenPostSettings.godRayIntensity);
+
+        screenPostShader->setValue("enableContactShadows", screenPostSettings.contactShadows ? 1 : 0);
+        screenPostShader->setValue("contactShadowDistance", screenPostSettings.contactShadowDistance);
+        screenPostShader->setValue("contactShadowIntensity", screenPostSettings.contactShadowIntensity);
+        screenPostShader->setValue("contactShadowThickness", screenPostSettings.contactShadowThickness);
+        screenPostShader->setValue("contactShadowSteps",
+                                   std::max(1, std::min(screenPostSettings.contactShadowSteps, 32)));
+
+        screenPostShader->setValue("enableWaterDrops", screenPostSettings.waterDrops ? 1 : 0);
+        screenPostShader->setValue("waterDropIntensity", screenPostSettings.waterDropIntensity);
+        screenPostShader->setValue("waterDropDensity", screenPostSettings.waterDropDensity);
+        screenPostShader->setValue("waterDropSpeed", screenPostSettings.waterDropSpeed);
+        screenPostShader->setValue("waterRain", screenPostSettings.waterRain);
+
+        screenPostShader->setValue("enableDepthOfField", screenPostSettings.depthOfField ? 1 : 0);
+        screenPostShader->setValue("dofFocusDistance", screenPostSettings.dofFocusDistance);
+        screenPostShader->setValue("dofFocusRange", screenPostSettings.dofFocusRange);
+        screenPostShader->setValue("dofIntensity", screenPostSettings.dofIntensity);
+        screenPostShader->setValue("dofSamples", std::max(1, std::min(screenPostSettings.dofSamples, 32)));
+
+        screenPostShader->setValue("enableFogScattering", screenPostSettings.fogScattering ? 1 : 0);
+        screenPostShader->setValue("fogDensity", screenPostSettings.fogDensity);
+        screenPostShader->setValue("fogStart", screenPostSettings.fogStart);
+        screenPostShader->setValue("fogIntensity", screenPostSettings.fogIntensity);
+        screenPostShader->setValue("fogAnisotropy", screenPostSettings.fogAnisotropy);
+        screenPostShader->setValue("fogSunStrength", screenPostSettings.fogSunStrength);
+        screenPostShader->setValue("fogColor", screenPostSettings.fogColor);
+
+        screenPostShader->setValue("enableRefraction", screenPostSettings.refraction ? 1 : 0);
+        screenPostShader->setValue("refractionStrength", screenPostSettings.refractionStrength);
+        screenPostShader->setValue("refractionScale", screenPostSettings.refractionScale);
+        screenPostShader->setValue("refractionSpeed", screenPostSettings.refractionSpeed);
+
+        screenPostShader->setValue("enableSubsurface", screenPostSettings.subsurface ? 1 : 0);
+        screenPostShader->setValue("sssStrength", screenPostSettings.sssStrength);
+        screenPostShader->setValue("sssRadius", screenPostSettings.sssRadius);
+        screenPostShader->setValue("sssSamples", std::max(1, std::min(screenPostSettings.sssSamples, 24)));
+        screenPostShader->setValue("sssColor", screenPostSettings.sssColor);
+
+        screenPostShader->setValue("enableVignette", screenPostSettings.vignette ? 1 : 0);
+        screenPostShader->setValue("vignetteStrength", screenPostSettings.vignetteStrength);
+        screenPostShader->setValue("vignetteRadius", screenPostSettings.vignetteRadius);
+        screenPostShader->setValue("vignetteSoftness", screenPostSettings.vignetteSoftness);
+
+        screenPostShader->setValue("enableFisheye", screenPostSettings.fisheye ? 1 : 0);
+        screenPostShader->setValue("fisheyeStrength", screenPostSettings.fisheyeStrength);
+
+        screenPostShader->setValue("motionBlurStrength", screenPostSettings.motionBlurStrength);
+        screenPostShader->setValue("bloomThreshold", screenPostSettings.bloomThreshold);
+
+        screenPostShader->setValue("enableToneMap", screenPostSettings.toneMap ? 1 : 0);
+        screenPostShader->setValue("tmBrightness", screenPostSettings.toneMapBrightness);
+        screenPostShader->setValue("tmContrast", screenPostSettings.toneMapContrast);
+        screenPostShader->setValue("tmSaturation", screenPostSettings.toneMapSaturation);
+        screenPostShader->setValue("tmHue", glm::radians(screenPostSettings.toneMapHue));
+        screenPostShader->setValue("tmGamma", screenPostSettings.toneMapGamma);
+        screenPostShader->setValue("tmBlack", screenPostSettings.toneMapBlack);
+        screenPostShader->setValue("tmWhite", screenPostSettings.toneMapWhite);
+        screenPostShader->setValue("tmColor", kVec3(screenPostSettings.toneMapColorR,
+                                                    screenPostSettings.toneMapColorG,
+                                                    screenPostSettings.toneMapColorB));
+
+        screenPostShader->setValue("enableHDR", screenPostSettings.hdr ? 1 : 0);
+
+        // HDR exposure: manual, or adapted to the scene's average luminance.
+        float postExposure = screenPostSettings.exposure;
+        if (screenPostSettings.hdr && screenPostSettings.autoExposure)
+        {
+            driver->generateMipmaps2D(fboTexColor);
+            const int mipLevel = (int)std::floor(std::log2((float)std::max(fboWidth, fboHeight)));
+            float averageColor[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+            driver->readTexture2DRGB(fboTexColor, mipLevel, averageColor);
+            const float averageLuminance = 0.2126f * averageColor[0] +
+                                           0.7152f * averageColor[1] +
+                                           0.0722f * averageColor[2];
+            float targetExposure = screenPostSettings.autoExposureKey / (averageLuminance + 0.001f);
+            targetExposure = glm::clamp(targetExposure, screenPostSettings.autoExposureMin,
+                                        screenPostSettings.autoExposureMax);
+            const float dt = glm::clamp(lastRenderDeltaTime, 0.0f, 0.25f);
+            const float alpha = glm::clamp(dt * screenPostSettings.autoExposureSpeed, 0.0f, 1.0f);
+            postAutoExposureCurrent = glm::mix(postAutoExposureCurrent, targetExposure, alpha);
+            postExposure = postAutoExposureCurrent;
+        }
+        else
+        {
+            postAutoExposureCurrent = screenPostSettings.exposure;
+        }
+        screenPostShader->setValue("exposure", postExposure);
+
+        screenPostShader->setValue("enableSSAO", screenPostSettings.ssao ? 1 : 0);
+        screenPostShader->setValue("enableSSR", screenPostSettings.ssr ? 1 : 0);
+        screenPostShader->setValue("enableSSGI", screenPostSettings.ssgi ? 1 : 0);
+        screenPostShader->setValue("ssaoRadius", screenPostSettings.ssaoRadius);
+        screenPostShader->setValue("ssaoIntensity", screenPostSettings.ssaoIntensity);
+        screenPostShader->setValue("ssrMaxDistance", screenPostSettings.ssrMaxDistance);
+        screenPostShader->setValue("ssrSteps", screenPostSettings.ssrSteps);
+        screenPostShader->setValue("ssgiRadius", screenPostSettings.ssgiRadius);
+        screenPostShader->setValue("ssgiIntensity", screenPostSettings.ssgiIntensity);
+        screenPostShader->setValue("ssgiRays", std::max(1, screenPostSettings.ssgiRays));
+        screenPostShader->setValue("ssgiSteps", std::max(1, screenPostSettings.ssgiSteps));
+        screenPostShader->setValue("ssrIntensity", screenPostSettings.ssrIntensity);
+        screenPostShader->setValue("ssrEdgeFade", screenPostSettings.ssrEdgeFade);
+        screenPostShader->setValue("ssaoBlur", screenPostSettings.ssaoBlur);
+        screenPostShader->setValue("ssgiBlur", screenPostSettings.ssgiBlur);
+        screenPostShader->setValue("ssrBlur", screenPostSettings.ssrBlur);
+        screenPostShader->setValue("fadeAlpha", screenFadeAlpha);
+        screenPostShader->setValue("fadeColor", screenFadeColor);
+
+        driver->drawIndexed(quadVao, 6);
+
+        // Output-space final passes. TAA resolves against the previous history
+        // (using the previous view-projection so camera jitter and motion are
+        // accounted for), FXAA cleans up remaining geometric edges, and the
+        // last pass adds lens-level chromatic aberration and film grain.
+        uint32_t stageFbo = fboPost;
+        uint32_t stageTex = fboTexPost;
+
+        if (screenPostSettings.taa)
+        {
+            ensureTAATargets();
+            const int historyIdx = taaHistoryIndex;
+            const int writeIdx = 1 - historyIdx;
+            const int historyValidThisFrame =
+                (taaHistoryValid && fboTexTAA[historyIdx] != 0) ? 1 : 0;
+
+            driver->bindFramebuffer(fboTAA[writeIdx]);
+            driver->setViewport(0, 0, fboWidth, fboHeight);
+            driver->setDepthTest(false);
+            screenPostShader->use();
+            driver->bindTexture2D(0, fboTexPost);
+            driver->bindTexture2D(1, fboTexDepth);
+            driver->bindTexture2D(6, fboTexTAA[historyIdx]);
+            screenPostShader->setValue("screenTexture", 0);
+            screenPostShader->setValue("depthTexture", 1);
+            screenPostShader->setValue("historyTexture", 6);
+            screenPostShader->setValue("postMode", 9);
+            screenPostShader->setValue("resolution", kVec2((float)fboWidth, (float)fboHeight));
+            screenPostShader->setValue("projectionMatrix", currentProjection);
+            screenPostShader->setValue("inverseProjection", glm::inverse(currentProjection));
+            screenPostShader->setValue("viewMatrix", currentView);
+            screenPostShader->setValue("inverseView", glm::inverse(currentView));
+            screenPostShader->setValue("previousViewProjection", previousViewProjection);
+            screenPostShader->setValue("cameraPosition", screenPostCamera->getGlobalPosition());
+            screenPostShader->setValue("nearPlane", screenPostCamera->getNearClip());
+            screenPostShader->setValue("farPlane", screenPostCamera->getFarClip());
+            screenPostShader->setValue("taaBlend",
+                                       glm::clamp(screenPostSettings.taaBlend, 0.0f, 0.95f));
+            screenPostShader->setValue("historyValid", historyValidThisFrame);
+            driver->drawIndexed(quadVao, 6);
+
+            stageFbo = fboTAA[writeIdx];
+            stageTex = fboTexTAA[writeIdx];
+            taaHistoryIndex = writeIdx;
+            taaHistoryValid = true;
+        }
+
+        if (screenPostSettings.fxaa)
+        {
+            ensureTargetLDR(fboFXAA, fboTexFXAA, fboFXAAWidth, fboFXAAHeight,
+                            fboWidth, fboHeight);
+            driver->bindFramebuffer(fboFXAA);
+            driver->setViewport(0, 0, fboWidth, fboHeight);
+            driver->setDepthTest(false);
+            screenPostShader->use();
+            driver->bindTexture2D(0, stageTex);
+            screenPostShader->setValue("screenTexture", 0);
+            screenPostShader->setValue("postMode", 10);
+            screenPostShader->setValue("resolution", kVec2((float)fboWidth, (float)fboHeight));
+            driver->drawIndexed(quadVao, 6);
+            stageFbo = fboFXAA;
+            stageTex = fboTexFXAA;
+        }
+
+        const bool needDisplayPass = screenPostSettings.taa || screenPostSettings.fxaa ||
+                                     screenPostSettings.chromaticAberration ||
+                                     screenPostSettings.filmGrain;
+        if (needDisplayPass)
+        {
+            ensureTargetLDR(fboFinal, fboTexFinal, fboFinalWidth, fboFinalHeight,
+                            fboWidth, fboHeight);
+            driver->bindFramebuffer(fboFinal);
+            driver->setViewport(0, 0, fboWidth, fboHeight);
+            driver->setDepthTest(false);
+            screenPostShader->use();
+            driver->bindTexture2D(0, stageTex);
+            screenPostShader->setValue("screenTexture", 0);
+            screenPostShader->setValue("postMode", 11);
+            screenPostShader->setValue("resolution", kVec2((float)fboWidth, (float)fboHeight));
+            screenPostShader->setValue("enableChromaticAberration",
+                                       screenPostSettings.chromaticAberration ? 1 : 0);
+            screenPostShader->setValue("chromaticAberrationIntensity",
+                                       screenPostSettings.chromaticAberrationIntensity);
+            screenPostShader->setValue("enableFilmGrain", screenPostSettings.filmGrain ? 1 : 0);
+            screenPostShader->setValue("filmGrainIntensity", screenPostSettings.filmGrainIntensity);
+            screenPostShader->setValue("filmGrainSize", screenPostSettings.filmGrainSize);
+            screenPostShader->setValue("filmGrainSpeed", screenPostSettings.filmGrainSpeed);
+            screenPostShader->setValue("screenTime", screenPostTime);
+            driver->drawIndexed(quadVao, 6);
+            stageFbo = fboFinal;
+            stageTex = fboTexFinal;
+        }
+
+        screenPostShader->unuse();
+        driver->unbindFramebuffer();
+        screenPostFinalFbo = stageFbo;
+        screenPostFinalTex = stageTex;
+
+        // Remember this camera pose for the next frame's vector motion blur.
+        lastPostViewMatrix = currentView;
+        lastPostProjectionMatrix = currentProjection;
+        hasLastPostMatrices = true;
+        screenPostActive = true;
+    }
+    bool kRenderer::saveFboToPng(const kString &path, bool includePost)
+    {
+        if (!enableScreenBuffer || fboWidth <= 0 || fboHeight <= 0 || driver == nullptr)
+            return false;
+
+        const uint32_t sourceFbo =
+            (includePost && screenPostActive)
+                ? (screenPostFinalFbo != 0 ? screenPostFinalFbo
+                                           : (fboPost != 0 ? fboPost : fbo))
+                : fbo;
+        std::vector<uint8_t> pixels;
+        driver->readFramebufferRGBA(sourceFbo, fboWidth, fboHeight, pixels);
+        if (pixels.size() < static_cast<size_t>(fboWidth) * static_cast<size_t>(fboHeight) * 4)
+            return false;
+
+        // GL rows are bottom-up; flip so the PNG is top-down.
+        std::vector<uint8_t> flipped(pixels.size());
+        const size_t rowBytes = static_cast<size_t>(fboWidth) * 4;
+        for (int y = 0; y < fboHeight; ++y)
+            std::memcpy(&flipped[static_cast<size_t>(y) * rowBytes],
+                        &pixels[static_cast<size_t>(fboHeight - 1 - y) * rowBytes], rowBytes);
+
+        return stbi_write_png(path.c_str(), fboWidth, fboHeight, 4, flipped.data(),
+                              static_cast<int>(rowBytes)) != 0;
     }
 
     int kRenderer::getFboWidth()
@@ -2905,6 +3813,96 @@ out vec4 outColor;
 uniform vec3 lineColor;
 void main() { outColor = vec4(lineColor, 1.0); }
 )";
+
+    static const char *kProbePreviewVS = R"(
+#version 330 core
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+uniform mat4 modelMatrix;
+uniform mat4 viewMatrix;
+uniform mat4 projectionMatrix;
+out vec3 vWorldPos;
+out vec3 vWorldNormal;
+void main() {
+    vec4 worldPos = modelMatrix * vec4(aPos, 1.0);
+    vWorldPos = worldPos.xyz;
+    vWorldNormal = normalize(mat3(modelMatrix) * aNormal);
+    gl_Position = projectionMatrix * viewMatrix * worldPos;
+}
+)";
+
+    static const char *kProbePreviewFS = R"(
+#version 330 core
+in vec3 vWorldPos;
+in vec3 vWorldNormal;
+uniform vec3 cameraPosition;
+uniform vec3 probeColor;
+uniform int previewMode;
+uniform samplerCube environmentMap;
+out vec4 outColor;
+void main() {
+    vec3 N = normalize(vWorldNormal);
+    vec3 V = normalize(cameraPosition - vWorldPos);
+    float ndv = clamp(dot(N, V), 0.0, 1.0);
+    vec3 result;
+    if (previewMode == 1) {
+        vec3 R = reflect(-V, N);
+        result = texture(environmentMap, R).rgb;
+        // Keep the sphere readable even when the captured environment is flat.
+        result *= 0.72 + 0.28 * ndv;
+        result += vec3(1.0) * pow(1.0 - ndv, 3.0) * 0.12;
+    } else {
+        // Editor preview: a headlight term gives the sphere its form while the
+        // baked irradiance determines its colour.
+        result = probeColor * (0.30 + 0.70 * ndv);
+        result += vec3(1.0) * pow(1.0 - ndv, 3.0) * 0.08;
+    }
+    outColor = vec4(result, 1.0);
+}
+)";
+
+    static void buildProbePreviewSphere(std::vector<float> &vertices,
+                                        int stacks, int slices)
+    {
+        const float pi = 3.14159265358979f;
+        auto appendVertex = [&vertices](const kVec3 &position)
+        {
+            // The sphere is unit-radius, so the normal is the position itself.
+            vertices.push_back(position.x);
+            vertices.push_back(position.y);
+            vertices.push_back(position.z);
+            vertices.push_back(position.x);
+            vertices.push_back(position.y);
+            vertices.push_back(position.z);
+        };
+        auto pointAt = [pi, stacks, slices](int stack, int slice)
+        {
+            const float phi = pi * (float)stack / (float)stacks;
+            const float theta = 2.0f * pi * (float)slice / (float)slices;
+            const float sinPhi = std::sin(phi);
+            return kVec3(sinPhi * std::cos(theta), std::cos(phi),
+                         sinPhi * std::sin(theta));
+        };
+
+        // Match kMeshGenerator::generateSphere's winding so back-face culling
+        // shows the front hemisphere consistently.
+        for (int s = 0; s < stacks; ++s)
+        {
+            for (int l = 0; l < slices; ++l)
+            {
+                const kVec3 a = pointAt(s, l);
+                const kVec3 b = pointAt(s, l + 1);
+                const kVec3 c = pointAt(s + 1, l);
+                const kVec3 d = pointAt(s + 1, l + 1);
+                appendVertex(a);
+                appendVertex(b);
+                appendVertex(c);
+                appendVertex(b);
+                appendVertex(d);
+                appendVertex(c);
+            }
+        }
+    }
 
     static void appendCircle(std::vector<float> &verts, kVec3 center,
                              kVec3 axisU, kVec3 axisV, float radius, int segments = 32)
@@ -3773,8 +4771,24 @@ void main() { outColor = vec4(lineColor, 1.0); }
             return;
         }
 
-        // Shape gizmos: wireframe overlay.
-        drawGizmoWireframe(world, gm, shape, kVec3(1.0f, 0.75f, 0.2f));
+        // Shape gizmos: wireframe overlay. Keep probes visually distinct from
+        // the generic editor gizmos so light and reflection probes are easy to
+        // tell apart in the scene viewport.
+        kVec3 wireColor(1.0f, 0.75f, 0.2f);
+        switch (object->getType())
+        {
+        case kNodeType::NODE_TYPE_LIGHT_PROBE:
+        case kNodeType::NODE_TYPE_LIGHT_PROBE_GROUP:
+            wireColor = kVec3(1.0f, 0.9f, 0.25f);
+            break;
+        case kNodeType::NODE_TYPE_REFLECTION_PROBE:
+        case kNodeType::NODE_TYPE_REFLECTION_PROBE_GROUP:
+            wireColor = kVec3(0.35f, 0.75f, 1.0f);
+            break;
+        default:
+            break;
+        }
+        drawGizmoWireframe(world, gm, shape, wireColor);
     }
 
     void kRenderer::drawGizmoWireframe(kWorld *world, const kMat4 &model,
@@ -3974,6 +4988,160 @@ void main() { outColor = vec4(lineColor, 1.0); }
         driver->setDepthTest(true);
         driver->setDepthWrite(true);
         debugLineShader->unuse();
+    }
+
+    void kRenderer::renderProbeGizmos(kWorld *world, kScene *scene)
+    {
+        if (!editorGizmosEnabled || world == nullptr || scene == nullptr ||
+            world->getMainCamera() == nullptr)
+            return;
+
+        const kMat4 view = world->getMainCamera()->getViewMatrix();
+        const kMat4 projection = world->getMainCamera()->getProjectionMatrix();
+        const kVec3 cameraPosition = kVec3(glm::inverse(view)[3]);
+
+        if (!probePreviewShader)
+        {
+            probePreviewShader = new kShader();
+            probePreviewShader->loadShadersCode(kProbePreviewVS, kProbePreviewFS);
+        }
+        if (probeSphereVao == 0)
+        {
+            std::vector<float> vertices;
+            buildProbePreviewSphere(vertices, 18, 36);
+            probeSphereVertexCount = (int)(vertices.size() / 6);
+
+            probeSphereVao = driver->createVertexArray();
+            probeSphereVbo = driver->createBuffer();
+            glBindVertexArray(static_cast<GLuint>(probeSphereVao));
+            glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(probeSphereVbo));
+            glBufferData(GL_ARRAY_BUFFER,
+                         static_cast<GLsizeiptr>(vertices.size() * sizeof(float)),
+                         vertices.data(), GL_STATIC_DRAW);
+            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void *)0);
+            glEnableVertexAttribArray(0);
+            glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float),
+                                  (void *)(3 * sizeof(float)));
+            glEnableVertexAttribArray(1);
+            glBindVertexArray(0);
+        }
+
+        const float sphereRadius = std::max(0.05f, iconGizmoSize * 0.75f);
+
+        auto drawPreviewSphere = [&](const kVec3 &center, kTextureCube *cube,
+                                     const kVec3 &fallbackColor)
+        {
+            kMat4 model(1.0f);
+            model[0][0] = sphereRadius;
+            model[1][1] = sphereRadius;
+            model[2][2] = sphereRadius;
+            model[3][0] = center.x;
+            model[3][1] = center.y;
+            model[3][2] = center.z;
+
+            probePreviewShader->use();
+            probePreviewShader->setValue("modelMatrix", model);
+            probePreviewShader->setValue("viewMatrix", view);
+            probePreviewShader->setValue("projectionMatrix", projection);
+            probePreviewShader->setValue("cameraPosition", cameraPosition);
+
+            const bool useCubemap = cube != nullptr;
+            if (useCubemap)
+            {
+                driver->bindTextureCube(0, cube->getTextureID());
+                probePreviewShader->setValue("environmentMap", 0);
+                probePreviewShader->setValue("previewMode", 1);
+            }
+            else
+            {
+                probePreviewShader->setValue("probeColor", fallbackColor);
+                probePreviewShader->setValue("previewMode", 0);
+            }
+
+            // Probe spheres are editor gizmos: always show them over the scene
+            // even when the probe sits inside geometry. Back-face culling keeps
+            // the preview visibly spherical without needing a depth buffer.
+            driver->setBlend(false);
+            driver->setDepthTest(false);
+            driver->setDepthWrite(false);
+            driver->setCullFace(true);
+            driver->drawArrays(probeSphereVao, kPrimitiveType::TRIANGLES,
+                               probeSphereVertexCount);
+
+            probePreviewShader->unuse();
+            if (useCubemap)
+                driver->unbindTextureCube(0);
+        };
+
+        auto drawInfluenceRadius = [&](const kVec3 &center, float radius,
+                                       const kVec3 &color)
+        {
+            if (radius <= 0.001f)
+                return;
+            kMat4 model(1.0f);
+            model[0][0] = radius * 2.0f;
+            model[1][1] = radius * 2.0f;
+            model[2][2] = radius * 2.0f;
+            model[3][0] = center.x;
+            model[3][1] = center.y;
+            model[3][2] = center.z;
+            drawGizmoWireframe(world, model, kGizmoShape::GIZMO_SHAPE_SPHERE, color);
+        };
+
+        const kVec3 lightWireColor(1.0f, 0.9f, 0.25f);
+        const kVec3 reflectionWireColor(0.35f, 0.75f, 1.0f);
+        // Before the first bake there is no irradiance/cubemap to display. Use
+        // a muted probe-type tint so the sphere remains a visible placeholder.
+        const kVec3 lightFallbackColor(0.38f, 0.35f, 0.28f);
+        const kVec3 reflectionFallbackColor(0.26f, 0.34f, 0.42f);
+
+        std::function<void(kObject *, bool)> walk;
+        walk = [&](kObject *node, bool ancestorActive)
+        {
+            if (node == nullptr)
+                return;
+            const bool active = ancestorActive && node->getActive();
+            if (!active)
+                return;
+
+            node->calculateModelMatrix();
+
+            if (dynamic_cast<kLightProbeGroup *>(node) != nullptr ||
+                dynamic_cast<kReflectionProbeGroup *>(node) != nullptr)
+            {
+                renderObjectGizmo(world, node);
+            }
+            else if (kLightProbe *lightProbe = dynamic_cast<kLightProbe *>(node))
+            {
+                const kVec3 center = lightProbe->getGlobalPosition();
+                const kVec3 color = lightProbe->isBaked()
+                                        ? lightProbe->getBakedIrradiance()
+                                        : lightFallbackColor;
+                drawPreviewSphere(center, nullptr, color);
+                drawInfluenceRadius(center, lightProbe->getInfluenceRadius(),
+                                    lightWireColor);
+            }
+            else if (kReflectionProbe *reflectionProbe =
+                         dynamic_cast<kReflectionProbe *>(node))
+            {
+                const kVec3 center = reflectionProbe->getGlobalPosition();
+                kTextureCube *cube = reflectionProbe->isBaked()
+                                         ? reflectionProbe->getBakedCubemap()
+                                         : nullptr;
+                drawPreviewSphere(center, cube, reflectionFallbackColor);
+                drawInfluenceRadius(center, reflectionProbe->getInfluenceRadius(),
+                                    reflectionWireColor);
+            }
+
+            for (kObject *child : node->getChildren())
+                walk(child, active);
+        };
+        walk(scene->getRootNode(), true);
+
+        driver->setDepthTest(true);
+        driver->setDepthWrite(true);
+        driver->setCullFace(true);
+        driver->setBlend(false);
     }
 
     void kRenderer::renderParticles(kWorld *world)

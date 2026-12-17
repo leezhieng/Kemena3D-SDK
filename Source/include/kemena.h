@@ -10,6 +10,7 @@
 #include "kworld.h"
 #include "kprefab.h"
 #include "kmeshgenerator.h"
+#include "klightingprobe.h"
 #include "kscriptmanager.h"
 #include "kguimanager.h"
 #include "kinputmanager.h"

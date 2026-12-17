@@ -366,14 +366,32 @@ namespace kemena
             for (const RawContact &rc : raw)
             {
                 // Bodies may be gone by the time we drain (teardown/Exit), skip them.
-                JPH::BodyLockRead lockA(bli, JPH::BodyID(rc.bodyA));
-                JPH::BodyLockRead lockB(bli, JPH::BodyID(rc.bodyB));
-                if (!lockA.Succeeded() || !lockB.Succeeded())
-                    continue;
-                const JPH::Body &ba = lockA.GetBody();
-                const JPH::Body &bb = lockB.GetBody();
-                const bool sensorA = ba.IsSensor();
-                const bool sensorB = bb.IsSensor();
+                // Read one body at a time. Holding two BodyLockRead locks at once
+                // trips Jolt's lock-order assertion ("a lock of same or higher
+                // priority was already taken") in debug builds, which crashed the
+                // editor the first time any contact event was drained.
+                bool sensorA = false;
+                bool sensorB = false;
+                bool dynamicA = false, kinematicA = false;
+                bool dynamicB = false, kinematicB = false;
+                {
+                    JPH::BodyLockRead lockA(bli, JPH::BodyID(rc.bodyA));
+                    if (!lockA.Succeeded())
+                        continue;
+                    const JPH::Body &ba = lockA.GetBody();
+                    sensorA = ba.IsSensor();
+                    dynamicA = ba.IsDynamic();
+                    kinematicA = ba.IsKinematic();
+                }
+                {
+                    JPH::BodyLockRead lockB(bli, JPH::BodyID(rc.bodyB));
+                    if (!lockB.Succeeded())
+                        continue;
+                    const JPH::Body &bb = lockB.GetBody();
+                    sensorB = bb.IsSensor();
+                    dynamicB = bb.IsDynamic();
+                    kinematicB = bb.IsKinematic();
+                }
                 if (sensorA && sensorB)
                     continue; // Jolt never pairs two sensors; ignore defensively.
 
@@ -383,8 +401,9 @@ namespace kemena
                     // A trigger only reports overlaps with movable actors. Ignore
                     // static geometry (e.g. a floor the volume rests on or sinks
                     // into) so OnTriggerEnter doesn't fire spuriously.
-                    const JPH::Body &other = sensorA ? bb : ba;
-                    if (!other.IsDynamic() && !other.IsKinematic())
+                    const bool otherMovable = sensorA ? (dynamicB || kinematicB)
+                                                      : (dynamicA || kinematicA);
+                    if (!otherMovable)
                         continue;
                 }
 

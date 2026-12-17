@@ -22,6 +22,7 @@
 namespace kemena
 {
     class kAnimator;
+    class kTexture2D;
 
     /**
      * @brief One blend-shape (morph target) attached to a mesh.
@@ -246,6 +247,81 @@ namespace kemena
          * @return Vector of UV coordinates.
          */
         std::vector<kVec2> getUVs();
+
+        /**
+         * @brief Appends a second (lightmap) UV coordinate.
+         *
+         * The lightmap UV set is optional. When present it is uploaded at
+         * vertex attribute location 12 and sampled by the lit mesh shaders.
+         */
+        void addLightmapUV(kVec2 uv);
+
+        /** @brief Returns a copy of the lightmap UV buffer. */
+        std::vector<kVec2> getLightmapUVs();
+
+        /** @brief Returns a mutable reference to the lightmap UV buffer. */
+        std::vector<kVec2> &getLightmapUVsRef();
+
+        /** @brief True when this mesh has a second UV set. */
+        bool hasLightmapUVs() const { return !lightmapUVs.empty(); }
+
+        /**
+         * @brief Assigns the baked lightmap image used by this mesh.
+         *
+         * The mesh takes ownership of @p texture and releases any previous one.
+         * Pass nullptr to remove the lightmap and fall back to real-time light.
+         */
+        void setLightmapTexture(kTexture2D *texture);
+
+        /** @brief Returns the baked lightmap texture, or nullptr. */
+        kTexture2D *getLightmapTexture() const { return lightmapTexture; }
+
+        /** @brief True when this mesh currently renders with a baked lightmap. */
+        bool hasLightmap() const { return lightmapTexture != nullptr; }
+
+        /** @brief Sets the project-relative path of the baked lightmap image. */
+        void setLightmapFile(const kString &file) { lightmapFile = file; }
+
+        /** @brief Returns the project-relative path of the lightmap image. */
+        const kString &getLightmapFile() const { return lightmapFile; }
+
+        /**
+         * @brief Stable per-root-instance key used by the editor's lighting cache.
+         *
+         * Imported sub-meshes have regenerated UUIDs, so the lighting cache uses
+         * this root-UUID + hierarchy-path key to find their baked lightmaps
+         * again after a world reload.
+         */
+        void setLightmapCacheKey(const kString &key) { lightmapCacheKey = key; }
+        const kString &getLightmapCacheKey() const { return lightmapCacheKey; }
+
+        /** @brief Marks the lightmap UV source (second UV set or primary UVs). */
+        void setLightmapUsePrimaryUV(bool usePrimary) { lightmapUsePrimaryUV = usePrimary; }
+
+        /** @brief True when the lightmap was baked from the primary UV set. */
+        bool getLightmapUsePrimaryUV() const { return lightmapUsePrimaryUV; }
+
+        /** @brief Sets the affine transform applied to the lightmap UVs. */
+        void setLightmapUVTransform(const kVec2 &scale, const kVec2 &offset)
+        {
+            lightmapUVScale = scale;
+            lightmapUVOffset = offset;
+        }
+
+        /** @brief Returns the lightmap UV scale. */
+        kVec2 getLightmapUVScale() const { return lightmapUVScale; }
+
+        /** @brief Returns the lightmap UV offset. */
+        kVec2 getLightmapUVOffset() const { return lightmapUVOffset; }
+
+        /** @brief Sets the HDR normalisation scale stored with the lightmap. */
+        void setLightmapScale(float scale) { lightmapScale = scale; }
+
+        /** @brief Returns the HDR normalisation scale stored with the lightmap. */
+        float getLightmapScale() const { return lightmapScale; }
+
+        /** @brief Removes the baked lightmap reference and texture. */
+        void clearLightmap();
 
         /**
          * @brief Appends a per-vertex colour.
@@ -660,6 +736,7 @@ namespace kemena
         std::vector<kVec3> vertices;
         std::vector<uint32_t> indices;
         std::vector<kVec2> uvs;
+        std::vector<kVec2> lightmapUVs; ///< Optional second UV set for baked lightmaps.
         std::vector<kVec3> vertexColors;
         std::vector<kVec3> normals;
         std::vector<kVec3> tangents;
@@ -676,6 +753,7 @@ namespace kemena
         uint32_t vertexBuffer = 0;      ///< Position VBO.
         uint32_t vertexColorBuffer = 0; ///< Vertex-colour VBO.
         uint32_t uvBuffer = 0;          ///< UV coordinate VBO.
+        uint32_t lightmapUvBuffer = 0;  ///< Second (lightmap) UV VBO.
         uint32_t normalBuffer = 0;      ///< Normal VBO.
         uint32_t tangentBuffer = 0;     ///< Tangent VBO.
         uint32_t bitangentBuffer = 0;   ///< Bitangent VBO.
@@ -697,6 +775,15 @@ namespace kemena
         bool isVisible = true;       ///< Render visibility flag.
         bool isCastShadow = true;    ///< Shadow-cast flag.
         bool isReceiveShadow = true; ///< Shadow-receive flag.
+
+        // Baked lightmap binding (not geometry).
+        kTexture2D *lightmapTexture = nullptr; ///< Owned GPU texture, or nullptr.
+        kString     lightmapFile;              ///< Project-relative image path.
+        kString     lightmapCacheKey;          ///< Root-instance + hierarchy-path key.
+        float       lightmapScale = 1.0f;      ///< HDR normalisation factor.
+        kVec2       lightmapUVScale = kVec2(1.0f, 1.0f);
+        kVec2       lightmapUVOffset = kVec2(0.0f, 0.0f);
+        bool        lightmapUsePrimaryUV = false;
 
         std::map<kString, kBoneInfo> boneInfoMap; ///< Bone name → info lookup.
         int boneCount = 0;                        ///< Total number of bones.

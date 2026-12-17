@@ -132,6 +132,12 @@ namespace kemena
 
 		io.IniFilename = nullptr; // Disable imgui.ini
 
+		// Only allow moving a window by its title bar. Without this, ImGui also
+		// starts a window drag when clicking and dragging any non-interactive
+		// area of the content, which made every panel behave like it had a
+		// full-surface grab handle.
+		io.ConfigWindowsMoveFromTitleBarOnly = true;
+
 		// Setup Dear ImGui style
 		ImGui::StyleColorsDark(); // Reset to the built-in dark base so every colour slot is initialised
 		setupComfortableDarkCyanStyle(); // "Comfortable Dark Cyan" (SouthCraftX via ImThemes) overrides

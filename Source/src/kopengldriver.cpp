@@ -1026,6 +1026,95 @@ namespace kemena
         return static_cast<uint32_t>(id);
     }
 
+    uint32_t kOpenGLDriver::createFBOColorTextureHDR(int width, int height)
+    {
+        GLuint id = 0;
+        glGenTextures(1, &id);
+        glBindTexture(GL_TEXTURE_2D, id);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, width, height, 0,
+                     GL_RGBA, GL_FLOAT, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        return static_cast<uint32_t>(id);
+    }
+
+    void kOpenGLDriver::resizeFBOColorTextureHDR(uint32_t texId, int width, int height)
+    {
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(texId));
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, width, height, 0,
+                     GL_RGBA, GL_FLOAT, nullptr);
+        glBindTexture(GL_TEXTURE_2D, 0);
+    }
+
+    uint32_t kOpenGLDriver::createFBOColorTextureMSAAHDR(int samples, int width, int height)
+    {
+        GLuint id = 0;
+        glGenTextures(1, &id);
+        glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, id);
+        glTexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, samples, GL_RGBA16F,
+                                width, height, GL_TRUE);
+        glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, 0);
+        return static_cast<uint32_t>(id);
+    }
+
+    void kOpenGLDriver::resizeFBOColorTextureMSAAHDR(uint32_t texId, int samples, int width, int height)
+    {
+        glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, static_cast<GLuint>(texId));
+        glTexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, samples, GL_RGBA16F,
+                                width, height, GL_TRUE);
+        glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, 0);
+    }
+
+    uint32_t kOpenGLDriver::createFBODepthStencilTexture(int width, int height)
+    {
+        GLuint id = 0;
+        glGenTextures(1, &id);
+        glBindTexture(GL_TEXTURE_2D, id);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, width, height, 0,
+                     GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        return static_cast<uint32_t>(id);
+    }
+
+    void kOpenGLDriver::attachFBODepthStencilTexture(uint32_t fboId, uint32_t texId)
+    {
+        glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(fboId));
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT,
+                               GL_TEXTURE_2D, static_cast<GLuint>(texId), 0);
+    }
+
+    void kOpenGLDriver::resizeFBODepthStencilTexture(uint32_t texId, int width, int height)
+    {
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(texId));
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, width, height, 0,
+                     GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, nullptr);
+        glBindTexture(GL_TEXTURE_2D, 0);
+    }
+
+    void kOpenGLDriver::blitFramebufferDepth(int srcX0, int srcY0, int srcX1, int srcY1,
+                                             int dstX0, int dstY0, int dstX1, int dstY1)
+    {
+        glBlitFramebuffer(srcX0, srcY0, srcX1, srcY1,
+                          dstX0, dstY0, dstX1, dstY1,
+                          GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+    }
+
+    void kOpenGLDriver::readFramebufferRGBA(uint32_t fboId, int width, int height,
+                                            std::vector<uint8_t> &out)
+    {
+        out.resize(static_cast<size_t>(width) * static_cast<size_t>(height) * 4);
+        glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(fboId));
+        glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, out.data());
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+
     uint32_t kOpenGLDriver::createFBODepthTextureArray(int width, int height, int layers)
     {
         GLuint id = 0;

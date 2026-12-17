@@ -461,6 +461,64 @@ namespace kemena
         return true;
     }
 
+    bool kScriptManager::callFunction(kScriptInstance *inst, const kString &functionName,
+                                      const kScriptGlobalValue *arg)
+    {
+        if (!inst || !inst->valid || !inst->module || !context || functionName.empty())
+            return false;
+
+        asIScriptFunction *fn = inst->module->GetFunctionByName(functionName.c_str());
+        if (!fn)
+            return false;
+
+        const int paramCount = fn->GetParamCount();
+        if (paramCount > 1 || (paramCount == 1 && !arg))
+            return false;
+
+        if (context->Prepare(fn) < 0)
+            return false;
+
+        if (paramCount == 1)
+        {
+            const kString &t = arg->typeName;
+            if      (t == "int")    context->SetArgDWord(0, (asDWORD)arg->i);
+            else if (t == "float")  context->SetArgFloat(0, arg->f);
+            else if (t == "double") context->SetArgDouble(0, (double)arg->f);
+            else if (t == "bool")   context->SetArgByte(0, arg->b ? 1 : 0);
+            else if (t == "kVec3")
+            {
+                kVec3 v(arg->vec[0], arg->vec[1], arg->vec[2]);
+                context->SetArgObject(0, &v);
+            }
+            else if (t == "string" || t == "cinematic")
+            {
+                kString s = arg->str;
+                context->SetArgObject(0, &s);
+            }
+            else if (t == "kObject@" || t == "kObject")
+                context->SetArgObject(0, arg->handle);
+            else
+            {
+                context->Unprepare();
+                return false;
+            }
+        }
+
+        int result = context->Execute();
+        if (result != asEXECUTION_FINISHED)
+        {
+            if (result == asEXECUTION_EXCEPTION)
+                printf("Script exception in %s (%s): %s\n",
+                       functionName.c_str(), inst->scriptUuid.c_str(),
+                       context->GetExceptionString());
+            context->Unprepare();
+            return false;
+        }
+
+        context->Unprepare();
+        return true;
+    }
+
     // -----------------------------------------------------------------------
     // Host bindings
     // -----------------------------------------------------------------------

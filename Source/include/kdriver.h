@@ -720,6 +720,32 @@ namespace kemena
                                           int dstX0, int dstY0, int dstX1, int dstY1) = 0;
 
         /**
+         * @brief Copies the depth region from the read FBO to the draw FBO.
+         *
+         * Used to resolve MSAA depth into the single-sample depth texture that the
+         * screen-space post effects sample. Backends that cannot do this keep the
+         * base no-op, which simply disables depth-dependent effects.
+         */
+        virtual void blitFramebufferDepth(int srcX0, int srcY0, int srcX1, int srcY1,
+                                          int dstX0, int dstY0, int dstX1, int dstY1)
+        {
+            (void)srcX0; (void)srcY0; (void)srcX1; (void)srcY1;
+            (void)dstX0; (void)dstY0; (void)dstX1; (void)dstY1;
+        }
+
+        /**
+         * @brief Reads an RGBA8 image from an FBO into @p out (bottom-up rows).
+         *
+         * Default implementation returns nothing; the OpenGL backend implements it
+         * for debug screenshots.
+         */
+        virtual void readFramebufferRGBA(uint32_t fboId, int width, int height,
+                                         std::vector<uint8_t> &out)
+        {
+            (void)fboId; (void)width; (void)height; out.clear();
+        }
+
+        /**
          * @brief Sets the draw buffer of the current FBO to COLOR_ATTACHMENT0.
          *
          * Required after attaching colour textures to ensure correct rendering.
@@ -761,6 +787,29 @@ namespace kemena
          */
         virtual void attachRenderbufferDepthStencil(uint32_t fboId, uint32_t rboId) = 0;
 
+        /**
+         * @brief Creates a depth+stencil texture (depth24-stencil8) for FBO attachment.
+         *
+         * Matching the MSAA depth renderbuffer format lets the backend resolve depth
+         * into it with blitFramebufferDepth(). Returns 0 when unsupported.
+         */
+        virtual uint32_t createFBODepthStencilTexture(int width, int height)
+        {
+            (void)width; (void)height; return 0;
+        }
+
+        /** @brief Attaches a depth+stencil texture to an FBO's depth-stencil attachment. */
+        virtual void attachFBODepthStencilTexture(uint32_t fboId, uint32_t texId)
+        {
+            (void)fboId; (void)texId;
+        }
+
+        /** @brief Re-allocates a depth+stencil texture with a new size. */
+        virtual void resizeFBODepthStencilTexture(uint32_t texId, int width, int height)
+        {
+            (void)texId; (void)width; (void)height;
+        }
+
         // --- FBO-managed textures --------------------------------------------
 
         /**
@@ -779,6 +828,35 @@ namespace kemena
          * @return Handle to the new texture.
          */
         virtual uint32_t createFBOColorTextureMSAA(int samples, int width, int height) = 0;
+
+        /**
+         * @brief Creates a floating-point (RGBA16F) colour texture for HDR rendering.
+         *
+         * Returns 0 when the backend cannot provide one; callers fall back to the
+         * regular 8-bit colour texture in that case.
+         */
+        virtual uint32_t createFBOColorTextureHDR(int width, int height)
+        {
+            (void)width; (void)height; return 0;
+        }
+
+        /** @brief Re-allocates an HDR colour texture with a new size. */
+        virtual void resizeFBOColorTextureHDR(uint32_t texId, int width, int height)
+        {
+            (void)texId; (void)width; (void)height;
+        }
+
+        /** @brief Creates a multi-sample RGBA16F colour texture for HDR MSAA. */
+        virtual uint32_t createFBOColorTextureMSAAHDR(int samples, int width, int height)
+        {
+            (void)samples; (void)width; (void)height; return 0;
+        }
+
+        /** @brief Re-allocates a multi-sample HDR colour texture with a new size. */
+        virtual void resizeFBOColorTextureMSAAHDR(uint32_t texId, int samples, int width, int height)
+        {
+            (void)texId; (void)samples; (void)width; (void)height;
+        }
 
         /**
          * @brief Creates a depth texture suitable for shadow-map FBO attachment.

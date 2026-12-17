@@ -440,6 +440,25 @@ namespace kemena
          */
         bool callEventWithObject(kScriptInstance *inst, kScriptEvent evt, kObject *other);
 
+        /**
+         * @brief Calls a named script function with zero or one argument.
+         *
+         * Used by cinematic event keyframes. The function is looked up on the
+         * instance's private module by name (so both hand-written functions and
+         * logic-graph entry points such as Update() can be invoked). At most one
+         * argument is supported; @p arg->typeName decides how it is bound
+         * ("int", "float", "double", "bool", "kVec3", "string" or "kObject@").
+         * Passing nullptr for @p arg only matches a zero-parameter function.
+         *
+         * @param inst         Live script instance whose module is searched.
+         * @param functionName Function name (without parameter list).
+         * @param arg          Optional argument description; may be null.
+         * @return true when the function existed, matched the argument shape
+         *         and finished without an exception.
+         */
+        bool callFunction(kScriptInstance *inst, const kString &functionName,
+                          const kScriptGlobalValue *arg = nullptr);
+
         // --- Host bindings ---------------------------------------------------
 
         /**
