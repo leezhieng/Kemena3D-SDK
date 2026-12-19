@@ -394,8 +394,8 @@ namespace kemena
         kVec3 ambientLightColor = kVec3(0.1f, 0.1f, 0.1f); ///< Scene ambient colour.
 
         bool  shadowsEnabled        = true;   ///< Render shadows for this scene.
-        float shadowBias            = 0.0006f;///< Constant shadow depth bias.
-        float shadowNormalBias      = 0.0015f;///< Slope-scaled component of shadow bias.
+        float shadowBias            = 0.0f;   ///< Constant shadow depth bias.
+        float shadowNormalBias      = 0.0003f;///< Slope-scaled component of shadow bias.
         float shadowNormalOffset    = 1.5f;   ///< Normal-offset distance in shadow-map texels.
         int   shadowMapResolution   = 2048;   ///< Per-cascade shadow map size in pixels.
         float shadowSoftness        = 1.5f;   ///< PCF tap spacing in shadow-map texels.

@@ -509,6 +509,17 @@ namespace kemena
         float getIconGizmoSize() const { return iconGizmoSize; }
 
         /**
+         * @brief Sets the visual radius of probe gizmo spheres.
+         *
+         * Independent of a probe group's influence radius / probe size; this
+         * only controls the editor preview sphere for light and reflection
+         * probes.
+         */
+        void  setProbeGizmoSize(float size) { probeGizmoSize = (size < 0.01f) ? 0.01f : size; }
+        /** @brief Returns the visual radius of probe gizmo spheres. */
+        float getProbeGizmoSize() const { return probeGizmoSize; }
+
+        /**
          * @brief Enables or disables automatic exposure adjustment.
          *
          * When enabled, the average luminance of the resolved FBO colour texture
@@ -825,7 +836,9 @@ namespace kemena
                                     const kMat4 &lightSpaceMatrix,
                                     const kMat4 &lightView,
                                     float lightRadius, float lightZExtent,
-                                    float deltaTime = 0.0f);
+                                    float deltaTime = 0.0f,
+                                    bool dynamicOnly = false,
+                                    bool ancestorStatic = false);
 
         /**
          * @brief Chooses the shared shadow-map resolution from the scene's
@@ -949,11 +962,12 @@ namespace kemena
         int      shadowCascadeCount = 3;      ///< Active cascades (1..kMaxShadowCascades).
         float    shadowSplitLambda  = 0.85f;  ///< 0 = uniform splits, 1 = logarithmic.
         bool     shadowDebug        = false;  ///< Tint fragments by cascade for debugging.
-        float    shadowBias         = 0.0006f;///< Constant shadow bias (passed to lit shaders).
-        float    shadowNormalBias   = 0.0015f;///< Slope-scaled shadow bias (passed to lit shaders).
+        float    shadowBias         = 0.0f;   ///< Constant shadow bias (passed to lit shaders).
+        float    shadowNormalBias   = 0.0003f;///< Slope-scaled shadow bias (passed to lit shaders).
         float    shadowNormalOffset = 1.5f;   ///< Normal-offset distance in shadow-map texels.
         float    shadowSoftness     = 1.5f;   ///< PCF tap spacing in shadow-map texels.
         float    iconGizmoSize      = 0.48f;  ///< Editor node gizmo icon billboard size (world units).
+        float    probeGizmoSize     = 0.50f;  ///< Editor probe preview sphere radius (world units).
         uint32_t shadowFbo          = 0;      ///< Single FBO; layer re-attached per cascade.
         uint32_t shadowTexArray     = 0;      ///< GL_TEXTURE_2D_ARRAY depth texture.
         kMat4    lightSpaceMatrices[kMaxShadowCascades]; ///< Per-cascade light projection*view matrices.
@@ -962,6 +976,9 @@ namespace kemena
         // state above stay stable for code built against the previous header.
         int      terrainShadowResolution = 0;   ///< Terrain-driven override (0 = none).
         int      allocatedShadowResolution = 0; ///< Size of shadowTexArray.
+        uint32_t dynamicShadowFbo       = 0;    ///< FBO for the dynamic-caster-only shadow map.
+        uint32_t dynamicShadowTexArray  = 0;    ///< Depth array holding only non-static casters.
+        int      dynamicShadowResolution = 0;   ///< Size of dynamicShadowTexArray.
 
         // Picking FBO
         bool enablePicking = false; ///< True when color-ID object picking is active.

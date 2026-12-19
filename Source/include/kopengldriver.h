@@ -378,6 +378,13 @@ namespace kemena
          */
         void readTexture2DRGB(uint32_t id, int mipLevel, float *pixels) override;
 
+        bool readTexture2DRGBAFloat(uint32_t id, int width, int height,
+                                    std::vector<float> &out) override;
+        bool readTexture2DDepthFloat(uint32_t id, int width, int height,
+                                     std::vector<float> &out) override;
+        bool writeTexture2DRGBAFloat(uint32_t id, int width, int height,
+                                     const float *rgba) override;
+
         /**
          * @brief Reads a single RGBA pixel from the current read framebuffer.
          * @param x Pixel x coordinate.

@@ -70,6 +70,22 @@ The automated batch script performs its tasks using the configurations below. If
 - **Extract to**: `glm`
 - **Build Required**: ❌ No
 
+### OpenCL Headers
+
+- **Website**: [OpenCL-Headers GitHub](https://github.com/KhronosGroup/OpenCL-Headers)
+- **Version**: `v2025.07.22`
+- **Git Clone**: `https://github.com/KhronosGroup/OpenCL-Headers.git`
+- **Extract to**: `opencl`
+- **Build Required**: ❌ No
+
+### OpenCL ICD Loader
+
+- **Website**: [OpenCL-ICD-Loader GitHub](https://github.com/KhronosGroup/OpenCL-ICD-Loader)
+- **Version**: `v2025.07.22`
+- **Git Clone**: `https://github.com/KhronosGroup/OpenCL-ICD-Loader.git`
+- **Extract to**: `opencl-icd`
+- **Build Required**: ✅ Yes (desktop; not required on Android, where the vendor OpenCL runtime is loaded at runtime)
+
 ### GLEW
 
 - **Website**: [GLEW GitHub](https://github.com/nigels-com/glew)

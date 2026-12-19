@@ -48,6 +48,36 @@ def run_cmd(cmd, cwd=None):
     if r.returncode != 0:
         sys.exit(r.returncode)
 
+def _norm_cmake_path(value: str) -> str:
+    try:
+        return Path(value).resolve().as_posix().lower()
+    except (OSError, RuntimeError, ValueError):
+        return value.replace("\\", "/").rstrip("/").lower()
+
+def cmake_cache_is_current(cache_file: Path, srcdir: Path, build_dir: Path) -> bool:
+    """Return True when CMakeCache.txt was generated for this source/build path.
+
+    If the repository folder was renamed or moved, the cached paths point at
+    the old location and CMake refuses to configure. Callers remove such stale
+    build folders and let CMake regenerate them.
+    """
+    try:
+        lines = cache_file.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    want_src = _norm_cmake_path(str(srcdir))
+    want_bin = _norm_cmake_path(str(build_dir))
+    found_src = None
+    found_bin = None
+    for line in lines:
+        if line.startswith("CMAKE_HOME_DIRECTORY:INTERNAL="):
+            found_src = line.split("=", 1)[1].strip()
+        elif line.startswith("CMAKE_CACHEFILE_DIR:INTERNAL="):
+            found_bin = line.split("=", 1)[1].strip()
+    if found_src is None or found_bin is None:
+        return False
+    return _norm_cmake_path(found_src) == want_src and _norm_cmake_path(found_bin) == want_bin
+
 def banner():
     print(r"""
   _  __   ___   __  __    ___    _  _     ___     ____    ___
@@ -124,6 +154,17 @@ def main():
     if sdl_dir.exists():
         cmake_args += f'-DSDL3_DIR="{sdl_dir / f"build_{abi}"}" '
 
+    # OpenCL headers (vendored by download_dep_android.py). Android devices
+    # provide OpenCL through their vendor runtime, which the SDK loads
+    # dynamically via dlopen; the headers are wired into the configure so they
+    # are installed alongside the Android SDK headers.
+    opencl_headers_dir = DEPS / "opencl"
+    if (opencl_headers_dir / "CL" / "cl.h").exists():
+        cmake_args += f'-DOPENCL_INCLUDE_DIR="{opencl_headers_dir.as_posix()}" '
+    else:
+        print(f"[WARN] OpenCL headers not found at '{opencl_headers_dir}'. "
+              "Run download_dep_android.py first.")
+
     print(f"\nConfiguration:")
     print(f"  NDK      : {ndk}")
     print(f"  ABI      : {abi}")
@@ -131,6 +172,12 @@ def main():
     print(f"  Config   : {config}")
     print(f"  Build Dir: {build_dir}")
     print(f"  Install  : {install_dir}")
+
+    # Remove a stale build cache if the repository folder was renamed/moved.
+    cache_file = build_dir / "CMakeCache.txt"
+    if cache_file.exists() and not cmake_cache_is_current(cache_file, ROOT, build_dir):
+        print(f"[CLEAN] Removing stale CMake cache in '{build_dir}' (source/build path changed).")
+        shutil.rmtree(build_dir, ignore_errors=True)
 
     # Configure
     print("\n--- Configuring ---")
@@ -146,6 +193,17 @@ def main():
     # Install
     print("\n--- Installing ---")
     run_cmd(f'cmake --install "{build_dir}" --config {config}')
+
+    # Stage the vendored OpenCL headers into the Android SDK output.
+    opencl_cl = DEPS / "opencl" / "CL"
+    if opencl_cl.is_dir():
+        inst_cl = install_dir / "include" / "CL"
+        inst_cl.mkdir(parents=True, exist_ok=True)
+        for header in opencl_cl.glob("*.h*"):
+            shutil.copy2(header, inst_cl / header.name)
+        print(f"  OpenCL headers staged to: {inst_cl}")
+    else:
+        print(f"  [INFO] No OpenCL headers staged (missing '{opencl_cl}').")
 
     print(f"\n{'='*70}")
     print(f"  Kemena3D Android SDK built successfully!")

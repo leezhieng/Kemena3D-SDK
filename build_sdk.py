@@ -81,9 +81,82 @@ def is_multi_config(generator):
     """Return True for generators that select the config at build time (VS, Xcode)."""
     return generator.startswith("Visual Studio") or generator == "Xcode"
 
+def stage_opencl_dependencies(build_mode: str, install_prefix: Path):
+    """Stage vendored OpenCL headers and the Khronos ICD loader into the SDK output."""
+    deps = ROOT / "Dependencies"
+
+    headers_src = deps / "opencl" / "CL"
+    if headers_src.is_dir():
+        headers_dst = install_prefix / "include" / "CL"
+        headers_dst.mkdir(parents=True, exist_ok=True)
+        copied = 0
+        for header in headers_src.glob("*.h*"):
+            shutil.copy2(header, headers_dst / header.name)
+            copied += 1
+        print(f"[OK] OpenCL headers staged to '{headers_dst}' ({copied} files).")
+    else:
+        print(f"[WARN] OpenCL headers not found at '{headers_src}'. "
+              "Run download_dep.py to fetch the OpenCL dependency.")
+
+    icd = deps / "opencl-icd" / f"build_{build_mode}"
+    candidates = [
+        icd / build_mode / "OpenCL.dll",       # MSVC multi-config
+        icd / build_mode / "libOpenCL.dylib",  # Xcode multi-config
+        icd / "OpenCL.dll",                    # MinGW
+        icd / "libOpenCL.dll",
+        icd / "libOpenCL.so",
+        icd / "libOpenCL.so.1",
+        icd / "libOpenCL.dylib",
+    ]
+    loader = next((c for c in candidates if c.exists()), None)
+    if loader is not None:
+        lib_dst = install_prefix / "lib"
+        lib_dst.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(loader, lib_dst / loader.name)
+        print(f"[OK] OpenCL ICD loader staged to '{lib_dst / loader.name}'.")
+    else:
+        print(f"[INFO] No built OpenCL ICD loader under '{icd}' "
+              "(the SDK will use the system OpenCL runtime).")
+
+def _norm_cmake_path(value: str) -> str:
+    try:
+        return Path(value).resolve().as_posix().lower()
+    except (OSError, RuntimeError, ValueError):
+        return value.replace("\\", "/").rstrip("/").lower()
+
+def cmake_cache_is_current(cache_file: Path, srcdir: Path, build_dir: Path) -> bool:
+    """Return True when CMakeCache.txt was generated for this source/build path.
+
+    If the repository folder was renamed or moved, the cached paths point at
+    the old location and CMake refuses to configure. Callers remove such stale
+    build folders and let CMake regenerate them.
+    """
+    try:
+        lines = cache_file.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    want_src = _norm_cmake_path(str(srcdir))
+    want_bin = _norm_cmake_path(str(build_dir))
+    found_src = None
+    found_bin = None
+    for line in lines:
+        if line.startswith("CMAKE_HOME_DIRECTORY:INTERNAL="):
+            found_src = line.split("=", 1)[1].strip()
+        elif line.startswith("CMAKE_CACHEFILE_DIR:INTERNAL="):
+            found_bin = line.split("=", 1)[1].strip()
+    if found_src is None or found_bin is None:
+        return False
+    return _norm_cmake_path(found_src) == want_src and _norm_cmake_path(found_bin) == want_bin
+
 def build_with_cmake(generator, build_mode, args, make_program=None):
     build_dir = ROOT / f"build_{build_mode}"
     install_prefix = ROOT / f"Output/{build_mode}"
+
+    cache_file = build_dir / "CMakeCache.txt"
+    if cache_file.exists() and not cmake_cache_is_current(cache_file, ROOT, build_dir):
+        print(f"[CLEAN] Removing stale CMake cache in '{build_dir}' "
+              "(source/build path changed).")
+        shutil.rmtree(build_dir, ignore_errors=True)
 
     make_arg = f'-DCMAKE_MAKE_PROGRAM="{make_program}" ' if make_program else ""
 
@@ -104,6 +177,9 @@ def build_with_cmake(generator, build_mode, args, make_program=None):
 
     # Install
     run_cmd(f'cmake --install "{build_dir}" --config {build_mode}')
+
+    # OpenCL dependency: headers + optional Khronos ICD loader in the output.
+    stage_opencl_dependencies(build_mode, install_prefix)
 
     print("[SUCCESS] Kemena3D SDK built and installed successfully.")
 
@@ -234,6 +310,23 @@ def main():
     args += f" -DKEMENA_D3D11={use_d3d11_flag}"
     args += f" -DKEMENA_GLES={use_gles_flag}"
     args += f" -DKEMENA_OPENGL_45={use_gl45_flag}"
+
+    # OpenCL dependency (vendored headers + optional Khronos ICD loader,
+    # fetched by download_dep.py). The SDK loads OpenCL dynamically at runtime;
+    # wiring the paths here makes the headers and loader part of the configure
+    # and SDK output so consumers get the standard CL headers.
+    deps_dir = ROOT / "Dependencies"
+    opencl_headers_dir = deps_dir / "opencl"
+    opencl_icd_dir = deps_dir / "opencl-icd"
+    if (opencl_headers_dir / "CL" / "cl.h").exists():
+        args += f' -DOPENCL_INCLUDE_DIR="{opencl_headers_dir.as_posix()}"'
+        print(f"[INFO] OpenCL headers: {opencl_headers_dir}")
+    else:
+        print(f"[WARN] OpenCL headers not found at '{opencl_headers_dir}'. "
+              "Run download_dep.py first (the SDK still builds and loads OpenCL dynamically).")
+    if opencl_icd_dir.exists():
+        args += f' -DOPENCL_ICD_LOADER_DIR="{opencl_icd_dir.as_posix()}"'
+        print(f"[INFO] OpenCL ICD loader: {opencl_icd_dir}")
 
     configs = []
     if config == "1":

@@ -70,6 +70,11 @@ namespace kemena
         specularColor = color;
     }
 
+    void kMaterial::setEmissiveColor(kVec3 color)
+    {
+        emissiveColor = color;
+    }
+
     void kMaterial::setShininess(float value)
     {
         shininess = value;
@@ -98,6 +103,11 @@ namespace kemena
     kVec3 kMaterial::getSpecularColor()
     {
         return specularColor;
+    }
+
+    kVec3 kMaterial::getEmissiveColor()
+    {
+        return emissiveColor;
     }
 
     float kMaterial::getShininess()

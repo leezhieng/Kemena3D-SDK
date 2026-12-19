@@ -32,7 +32,26 @@ namespace kemena
     {
     public:
         kLightProbeGroup(kObject *parentNode = nullptr);
+
+        /**
+         * @brief World-space size of the probes placed by this group.
+         *
+         * Controls the grid spacing used by "Auto Add Probes" (smaller size
+         * places more probes in the same volume) and is assigned as the
+         * influence radius of existing and newly created light probes.
+         */
+        float getProbeSize() const { return probeSize; }
+        void setProbeSize(float value);
+
+        /** @brief Whether the child probes are shown in the editor viewport. */
+        bool getProbesVisible() const { return probesVisible; }
+        void setProbesVisible(bool value) { probesVisible = value; }
+
         json serialize() override;
+
+    private:
+        float probeSize = 2.0f;
+        bool probesVisible = true;
     };
 
     /**
@@ -76,7 +95,26 @@ namespace kemena
     {
     public:
         kReflectionProbeGroup(kObject *parentNode = nullptr);
+
+        /**
+         * @brief World-space size of the probes placed by this group.
+         *
+         * Controls the grid spacing used by "Auto Add Probes" (smaller size
+         * places more probes in the same volume) and is assigned as the
+         * influence radius of existing and newly created reflection probes.
+         */
+        float getProbeSize() const { return probeSize; }
+        void setProbeSize(float value);
+
+        /** @brief Whether the child probes are shown in the editor viewport. */
+        bool getProbesVisible() const { return probesVisible; }
+        void setProbesVisible(bool value) { probesVisible = value; }
+
         json serialize() override;
+
+    private:
+        float probeSize = 4.0f;
+        bool probesVisible = true;
     };
 
     /**

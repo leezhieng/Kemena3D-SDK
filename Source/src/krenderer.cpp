@@ -18,10 +18,13 @@
 #include "kdecal.h"
 #include "klightingprobe.h"
 #include "ktexturecube.h"
+#include "kscreenfx_opencl.h"
+#include <algorithm>
 #include <functional>
 #include <fstream>
 #include <cstring>
 #include <cmath>
+#include <utility>
 #include "stb_image_write.h"
 
 namespace kemena
@@ -207,6 +210,16 @@ namespace kemena
             {
                 driver->deleteFBOTexture(shadowTexArray);
                 shadowTexArray = 0;
+            }
+            if (dynamicShadowFbo)
+            {
+                driver->deleteFramebuffer(dynamicShadowFbo);
+                dynamicShadowFbo = 0;
+            }
+            if (dynamicShadowTexArray)
+            {
+                driver->deleteFBOTexture(dynamicShadowTexArray);
+                dynamicShadowTexArray = 0;
             }
         }
 
@@ -679,6 +692,7 @@ void main()
 
                 for (int cascade = 0; cascade < cascCount; ++cascade)
                 {
+                    driver->bindFramebuffer(shadowFbo);
                     float splitNear = (cascade == 0) ? camNear : cascadeSplits[cascade - 1];
                     float splitFar = cascadeSplits[cascade];
 
@@ -779,6 +793,26 @@ void main()
                                            lightSpaceMatrices[cascade], lightView,
                                            std::max(halfW, halfH), zExtent, deltaTime);
                     shadowShader->unuse();
+
+                    // Second, lower-resolution cascade layer containing only
+                    // non-static casters. Static lightmapped receivers sample
+                    // this map so dynamic drop shadows are applied without
+                    // double-applying the baked static occlusion.
+                    if (dynamicShadowTexArray != 0 && dynamicShadowFbo != 0)
+                    {
+                        const int dynRes = std::max(256, mapResolution / 2);
+                        driver->bindFramebuffer(dynamicShadowFbo);
+                        driver->attachFBODepthTextureLayer(dynamicShadowFbo,
+                                                           dynamicShadowTexArray, cascade);
+                        driver->setViewport(0, 0, dynRes, dynRes);
+                        driver->clear(false, true, false);
+                        shadowShader->use();
+                        renderSceneGraphShadow(world, scene, scene->getRootNode(),
+                                               lightSpaceMatrices[cascade], lightView,
+                                               std::max(halfW, halfH), zExtent, deltaTime,
+                                               true);
+                        shadowShader->unuse();
+                    }
                 }
             }
         }
@@ -1170,6 +1204,7 @@ void main()
                     shader->setValue("material.ambient", currentMesh->getMaterial()->getAmbientColor());
                     shader->setValue("material.diffuse", currentMesh->getMaterial()->getDiffuseColor());
                     shader->setValue("material.specular", currentMesh->getMaterial()->getSpecularColor());
+                    shader->setValue("material.emissive", currentMesh->getMaterial()->getEmissiveColor());
                     shader->setValue("material.shininess", currentMesh->getMaterial()->getShininess());
                     shader->setValue("material.metallic", currentMesh->getMaterial()->getMetallic());
                     shader->setValue("material.roughness", currentMesh->getMaterial()->getRoughness());
@@ -1253,8 +1288,26 @@ void main()
                     // diffuse light for meshes that are not using a baked
                     // lightmap; reflection probes replace the skybox IBL
                     // environment for PBR/Phong materials.
-                    const kVec3 meshCenter = currentMesh->getWorldAABB().center();
+                    const kAABB meshBounds = currentMesh->getWorldAABB();
+                    const kVec3 meshCenter = meshBounds.center();
+                    const bool meshBoundsValid = meshBounds.isValid();
                     const uint32_t meshLayers = currentMesh->getLayerMask();
+                    // Measure probe distance to the mesh bounds rather than its
+                    // centre so large or non-static meshes still pick up the
+                    // probes that surround them (even with a small probe size).
+                    auto probeDistanceSqToMesh = [&](const kVec3 &probePos) -> float
+                    {
+                        if (!meshBoundsValid)
+                        {
+                            const kVec3 d = probePos - meshCenter;
+                            return glm::dot(d, d);
+                        }
+                        const kVec3 closest(std::clamp(probePos.x, meshBounds.min.x, meshBounds.max.x),
+                                            std::clamp(probePos.y, meshBounds.min.y, meshBounds.max.y),
+                                            std::clamp(probePos.z, meshBounds.min.z, meshBounds.max.z));
+                        const kVec3 d = probePos - closest;
+                        return glm::dot(d, d);
+                    };
                     // A mesh is effectively static when it or an ancestor is
                     // static. Baked lightmaps belong to that static hierarchy;
                     // a dynamic object that still carries an old lightmap uses
@@ -1272,34 +1325,116 @@ void main()
                     const bool useMeshLightmap =
                         currentMesh->hasLightmap() && effectivelyStatic &&
                         !drawInstancedGroup;
-                    const CachedLightProbe *nearestLightProbe = nullptr;
-                    float nearestLightDistSq = 1e30f;
+                    // Gather multiple nearby light probes and let the shader
+                    // interpolate them per fragment. Each probe is weighted by
+                    // its direction from the fragment, distance and baked
+                    // intensity so surfaces blend smoothly between probes
+                    // instead of popping to one probe's colour.
+                    constexpr int kMaxLightProbeUniforms = 32;
+                    const float kProbeRangeScale = 1.35f;
+                    std::vector<float> probePosX(kMaxLightProbeUniforms, 0.0f);
+                    std::vector<float> probePosY(kMaxLightProbeUniforms, 0.0f);
+                    std::vector<float> probePosZ(kMaxLightProbeUniforms, 0.0f);
+                    std::vector<float> probeColorR(kMaxLightProbeUniforms, 0.0f);
+                    std::vector<float> probeColorG(kMaxLightProbeUniforms, 0.0f);
+                    std::vector<float> probeColorB(kMaxLightProbeUniforms, 0.0f);
+                    std::vector<float> probeRadius(kMaxLightProbeUniforms, 0.0f);
+                    int lightProbeCount = 0;
                     if (!useMeshLightmap)
                     {
+                        struct ProbeCandidate
+                        {
+                            const CachedLightProbe *probe = nullptr;
+                            float distSq = 0.0f;
+                            bool taken = false;
+                        };
+                        std::vector<ProbeCandidate> candidates;
+                        candidates.reserve(lightProbeCache.size());
                         for (const CachedLightProbe &probe : lightProbeCache)
                         {
                             if ((probe.affectLayerMask & meshLayers) == 0u)
                                 continue;
-                            const kVec3 delta = probe.position - meshCenter;
-                            const float distSq = glm::dot(delta, delta);
-                            if (probe.influenceRadius > 0.0f &&
-                                distSq > probe.influenceRadius * probe.influenceRadius)
-                                continue;
-                            if (distSq < nearestLightDistSq)
+                            const float distSq = probeDistanceSqToMesh(probe.position);
+                            if (probe.influenceRadius > 0.0f)
                             {
-                                nearestLightDistSq = distSq;
-                                nearestLightProbe = &probe;
+                                const float range = probe.influenceRadius * kProbeRangeScale;
+                                if (distSq > range * range)
+                                    continue;
+                            }
+                            candidates.push_back({&probe, distSq, false});
+                        }
+                        // Pick a spatially distributed set of probes instead
+                        // of only the nearest few to one point, so the whole
+                        // mesh (not just the corner nearest the first probes)
+                        // receives smoothly interpolated probe lighting.
+                        std::vector<float> minSepSq(candidates.size(), 1e30f);
+                        std::vector<int> selected;
+                        selected.reserve(kMaxLightProbeUniforms);
+                        for (int slot = 0;
+                             slot < kMaxLightProbeUniforms &&
+                             selected.size() < candidates.size();
+                             ++slot)
+                        {
+                            int best = -1;
+                            float bestScore = -1e30f;
+                            for (int ci = 0; ci < (int)candidates.size(); ++ci)
+                            {
+                                if (candidates[(size_t)ci].taken)
+                                    continue;
+                                float score = selected.empty()
+                                                  ? -candidates[(size_t)ci].distSq
+                                                  : minSepSq[(size_t)ci] -
+                                                        candidates[(size_t)ci].distSq * 2.0f;
+                                if (score > bestScore)
+                                {
+                                    bestScore = score;
+                                    best = ci;
+                                }
+                            }
+                            if (best < 0)
+                                break;
+                            ProbeCandidate &chosen = candidates[(size_t)best];
+                            chosen.taken = true;
+                            selected.push_back(best);
+                            const kVec3 &chosenPos = chosen.probe->position;
+                            for (size_t ci = 0; ci < candidates.size(); ++ci)
+                            {
+                                if (candidates[ci].taken)
+                                    continue;
+                                const kVec3 d = candidates[ci].probe->position - chosenPos;
+                                minSepSq[ci] = std::min(minSepSq[ci], glm::dot(d, d));
                             }
                         }
+                        lightProbeCount = (int)selected.size();
+                        for (int i = 0; i < lightProbeCount; ++i)
+                        {
+                            const CachedLightProbe &probe =
+                                *candidates[(size_t)selected[(size_t)i]].probe;
+                            probePosX[(size_t)i] = probe.position.x;
+                            probePosY[(size_t)i] = probe.position.y;
+                            probePosZ[(size_t)i] = probe.position.z;
+                            probeColorR[(size_t)i] = probe.irradiance.r;
+                            probeColorG[(size_t)i] = probe.irradiance.g;
+                            probeColorB[(size_t)i] = probe.irradiance.b;
+                            probeRadius[(size_t)i] = probe.influenceRadius;
+                        }
                     }
+                    shader->setValue("lightProbeCount", lightProbeCount);
+                    shader->setValue("lightProbePosX", probePosX);
+                    shader->setValue("lightProbePosY", probePosY);
+                    shader->setValue("lightProbePosZ", probePosZ);
+                    shader->setValue("lightProbeColorR", probeColorR);
+                    shader->setValue("lightProbeColorG", probeColorG);
+                    shader->setValue("lightProbeColorB", probeColorB);
+                    shader->setValue("lightProbeRadius", probeRadius);
+
                     const CachedReflectionProbe *nearestReflectionProbe = nullptr;
                     float nearestReflectionDistSq = 1e30f;
                     for (const CachedReflectionProbe &probe : reflectionProbeCache)
                     {
                         if ((probe.affectLayerMask & meshLayers) == 0u)
                             continue;
-                        const kVec3 delta = probe.position - meshCenter;
-                        const float distSq = glm::dot(delta, delta);
+                        const float distSq = probeDistanceSqToMesh(probe.position);
                         if (probe.influenceRadius > 0.0f &&
                             distSq > probe.influenceRadius * probe.influenceRadius)
                             continue;
@@ -1310,10 +1445,9 @@ void main()
                         }
                     }
 
-                    // Scene ambient (+ baked light-probe indirect diffuse).
+                    // Scene ambient (light-probe indirect is applied per
+                    // fragment in the shader from the uniforms above).
                     kVec3 sceneAmbient = scene->getAmbientLightColor();
-                    if (nearestLightProbe != nullptr)
-                        sceneAmbient += nearestLightProbe->irradiance;
                     shader->setValue("sceneAmbient", sceneAmbient);
                     const bool useReflectionProbe = nearestReflectionProbe != nullptr;
                     shader->setValue("skyboxAmbientEnabled",
@@ -1402,6 +1536,16 @@ void main()
                     shader->setValue("shadowNormalBias", shadowNormalBias);
                     shader->setValue("shadowNormalOffset", shadowNormalOffset);
                     shader->setValue("shadowSoftness", shadowSoftness);
+
+                    // Dynamic-caster-only shadow map (used by lightmapped
+                    // static receivers to apply dynamic drop shadows).
+                    const int dynamicShadowUnit = 11;
+                    driver->bindTexture2DArray(dynamicShadowUnit, dynamicShadowTexArray);
+                    shader->setValue("dynamicShadowMapArray", dynamicShadowUnit);
+                    shader->setValue("dynamicShadowEnabled",
+                                     enableShadow && dynamicShadowTexArray != 0);
+                    shader->setValue("dynamicShadowResolution",
+                                     (float)std::max(1, dynamicShadowResolution));
 
                     // Material textures
                     for (size_t k = 0; k < currentMesh->getMaterial()->getTextures().size(); k++)
@@ -1537,6 +1681,7 @@ void main()
                         driver->unbindTextureCube(k);
                     }
                     driver->unbindTexture2DArray(shadowUnit);
+                    driver->unbindTexture2DArray(dynamicShadowUnit);
                     if (skyboxBound)
                         driver->unbindTextureCube(skyboxUnit);
                     driver->unbindTexture2D(lightmapUnit);
@@ -1593,6 +1738,7 @@ void main()
                     shader->setValue("material.ambient", mat->getAmbientColor());
                     shader->setValue("material.diffuse", mat->getDiffuseColor());
                     shader->setValue("material.specular", mat->getSpecularColor());
+                    shader->setValue("material.emissive", mat->getEmissiveColor());
                     shader->setValue("material.shininess", mat->getShininess());
                     shader->setValue("material.metallic", mat->getMetallic());
                     shader->setValue("material.roughness", mat->getRoughness());
@@ -2055,12 +2201,15 @@ void main()
 
     void kRenderer::renderSceneGraphShadow(kWorld *world, kScene *scene, kObject *currentNode,
                                            const kMat4 &lightSpaceMatrix, const kMat4 &lightView,
-                                           float lightRadius, float lightZExtent, float deltaTime)
+                                           float lightRadius, float lightZExtent, float deltaTime,
+                                           bool dynamicOnly, bool ancestorStatic)
     {
         if (currentNode == nullptr || !currentNode->getActive())
             return;
 
         currentNode->calculateModelMatrix();
+        const bool effectiveStatic = ancestorStatic || currentNode->getStatic();
+        const bool skipForDynamicOnly = dynamicOnly && effectiveStatic;
 
         if (currentNode->getType() == kNodeType::NODE_TYPE_MESH)
         {
@@ -2071,8 +2220,8 @@ void main()
             // are exempt — their local AABB is the rest pose, which can be far
             // smaller than the animated pose, so culling them risks dropout.
             bool inCascade = true;
-            if (currentMesh->getCastShadow() && !currentMesh->getSkinned() &&
-                currentMesh->getLocalAABB().isValid())
+            if (currentMesh->getCastShadow() && !skipForDynamicOnly &&
+                !currentMesh->getSkinned() && currentMesh->getLocalAABB().isValid())
             {
                 kAABB wb = currentMesh->getWorldAABB();
                 const float margin = lightRadius * 0.02f + 0.01f;
@@ -2096,7 +2245,7 @@ void main()
                               mxz < -2.0f * lightZExtent - margin || mnz > margin);
             }
 
-            if (currentMesh->getCastShadow() && inCascade)
+            if (currentMesh->getCastShadow() && !skipForDynamicOnly && inCascade)
             {
                 shadowShader->setValue("lightSpaceMatrix", lightSpaceMatrix);
                 shadowShader->setValue("modelMatrix", currentMesh->getModelMatrixWorld());
@@ -2154,7 +2303,7 @@ void main()
             if (currentNode->getChildren().at(i) != nullptr)
                 renderSceneGraphShadow(world, scene, currentNode->getChildren().at(i),
                                        lightSpaceMatrix, lightView, lightRadius, lightZExtent,
-                                       deltaTime);
+                                       deltaTime, dynamicOnly, effectiveStatic);
         }
     }
 
@@ -2490,6 +2639,21 @@ void main() {}
 
         if (!driver->isFramebufferComplete())
             std::cerr << "Shadow framebuffer is incomplete" << std::endl;
+
+        // Dynamic-caster-only shadow map, at half resolution to limit cost.
+        if (dynamicShadowTexArray != 0)
+        {
+            driver->deleteFBOTexture(dynamicShadowTexArray);
+            dynamicShadowTexArray = 0;
+        }
+        dynamicShadowResolution = std::max(256, resolution / 2);
+        dynamicShadowTexArray = driver->createFBODepthTextureArray(
+            dynamicShadowResolution, dynamicShadowResolution, kMaxShadowCascades);
+        if (dynamicShadowFbo == 0)
+            dynamicShadowFbo = driver->createFramebuffer();
+        driver->attachFBODepthTextureLayer(dynamicShadowFbo, dynamicShadowTexArray, 0);
+        if (!driver->isFramebufferComplete())
+            std::cerr << "Dynamic shadow framebuffer is incomplete" << std::endl;
         driver->unbindFramebuffer();
 
         allocatedShadowResolution = resolution;
@@ -2789,6 +2953,87 @@ void main() {}
             screenPostShader->setValue("screenTime", screenPostTime);
         };
 
+        // Try the OpenCL screen-space path for SSGI/SSR. It refines ray hits
+        // with bisection, decorrelates rays per pixel and pre-blurs the result,
+        // then uploads the effect buffers directly into the GI/SSR targets.
+        // When OpenCL or a driver readback/upload is unavailable the GLSL
+        // effect passes below run unchanged.
+        bool giOpenClDone = false;
+        bool ssrOpenClDone = false;
+        if (screenPostSettings.ssgi || screenPostSettings.ssr)
+        {
+            kScreenFxOpenCL &fx = kScreenFxOpenCL::instance();
+            if (fx.available())
+            {
+                std::vector<float> colorData;
+                std::vector<float> depthData;
+                const bool haveColor = driver->readTexture2DRGBAFloat(
+                    fboTexColor, fboWidth, fboHeight, colorData);
+                const bool haveDepth = driver->readTexture2DDepthFloat(
+                    fboTexDepth, fboWidth, fboHeight, depthData);
+                if (haveColor && haveDepth &&
+                    colorData.size() >= (size_t)fboWidth * (size_t)fboHeight * 4 &&
+                    depthData.size() >= (size_t)fboWidth * (size_t)fboHeight)
+                {
+                    float projData[16];
+                    float invProjData[16];
+                    std::memcpy(projData, &currentProjection[0][0], sizeof(projData));
+                    const kMat4 inverseProjectionCurrent = glm::inverse(currentProjection);
+                    std::memcpy(invProjData, &inverseProjectionCurrent[0][0], sizeof(invProjData));
+
+                    if (screenPostSettings.ssgi)
+                    {
+                        kScreenFxSsgiParams giParams;
+                        giParams.outWidth = giWidth;
+                        giParams.outHeight = giHeight;
+                        giParams.radius = screenPostSettings.ssgiRadius;
+                        giParams.intensity = screenPostSettings.ssgiIntensity;
+                        giParams.rays = std::max(1, screenPostSettings.ssgiRays);
+                        giParams.steps = std::max(1, screenPostSettings.ssgiSteps);
+                        giParams.blurRadius =
+                            std::max(0, std::min(3, screenPostSettings.ssgiBlur));
+                        std::vector<float> giOut;
+                        if (fx.runSSGI(colorData.data(), depthData.data(),
+                                       fboWidth, fboHeight, projData, invProjData,
+                                       giParams, giOut))
+                        {
+                            ensureTarget(fboGI, fboTexGI, fboGIWidth, fboGIHeight,
+                                         giWidth, giHeight);
+                            driver->unbindFramebuffer();
+                            if (driver->writeTexture2DRGBAFloat(fboTexGI, giWidth, giHeight,
+                                                                 giOut.data()))
+                                giOpenClDone = true;
+                        }
+                    }
+
+                    if (screenPostSettings.ssr)
+                    {
+                        kScreenFxSsrParams ssrParams;
+                        ssrParams.outWidth = ssrWidth;
+                        ssrParams.outHeight = ssrHeight;
+                        ssrParams.maxDistance = screenPostSettings.ssrMaxDistance;
+                        ssrParams.steps = std::max(1, screenPostSettings.ssrSteps);
+                        ssrParams.intensity = screenPostSettings.ssrIntensity;
+                        ssrParams.thickness = screenPostSettings.ssrThickness;
+                        ssrParams.blurRadius =
+                            std::max(0, std::min(3, screenPostSettings.ssrBlur));
+                        std::vector<float> ssrOut;
+                        if (fx.runSSR(colorData.data(), depthData.data(),
+                                      fboWidth, fboHeight, projData, invProjData,
+                                      ssrParams, ssrOut))
+                        {
+                            ensureTarget(fboSSR, fboTexSSR, fboSSRWidth, fboSSRHeight,
+                                         ssrWidth, ssrHeight);
+                            driver->unbindFramebuffer();
+                            if (driver->writeTexture2DRGBAFloat(fboTexSSR, ssrWidth, ssrHeight,
+                                                                 ssrOut.data()))
+                                ssrOpenClDone = true;
+                        }
+                    }
+                }
+            }
+        }
+
         if (screenPostSettings.ssao)
         {
             beginEffectPass(fboAO, fboTexAO, fboAOWidth, fboAOHeight,
@@ -2798,7 +3043,7 @@ void main() {}
             driver->drawIndexed(quadVao, 6);
         }
 
-        if (screenPostSettings.ssgi)
+        if (screenPostSettings.ssgi && !giOpenClDone)
         {
             beginEffectPass(fboGI, fboTexGI, fboGIWidth, fboGIHeight,
                             giWidth, giHeight, /*mode*/ 1);
@@ -2809,7 +3054,7 @@ void main() {}
             driver->drawIndexed(quadVao, 6);
         }
 
-        if (screenPostSettings.ssr)
+        if (screenPostSettings.ssr && !ssrOpenClDone)
         {
             beginEffectPass(fboSSR, fboTexSSR, fboSSRWidth, fboSSRHeight,
                             ssrWidth, ssrHeight, /*mode*/ 2);
@@ -3054,8 +3299,11 @@ void main() {}
         screenPostShader->setValue("ssrIntensity", screenPostSettings.ssrIntensity);
         screenPostShader->setValue("ssrEdgeFade", screenPostSettings.ssrEdgeFade);
         screenPostShader->setValue("ssaoBlur", screenPostSettings.ssaoBlur);
-        screenPostShader->setValue("ssgiBlur", screenPostSettings.ssgiBlur);
-        screenPostShader->setValue("ssrBlur", screenPostSettings.ssrBlur);
+        // Buffers produced by the OpenCL path are already pre-blurred.
+        screenPostShader->setValue("ssgiBlur",
+                                   giOpenClDone ? 0 : screenPostSettings.ssgiBlur);
+        screenPostShader->setValue("ssrBlur",
+                                   ssrOpenClDone ? 0 : screenPostSettings.ssrBlur);
         screenPostShader->setValue("fadeAlpha", screenFadeAlpha);
         screenPostShader->setValue("fadeColor", screenFadeColor);
 
@@ -3852,9 +4100,13 @@ void main() {
         result *= 0.72 + 0.28 * ndv;
         result += vec3(1.0) * pow(1.0 - ndv, 3.0) * 0.12;
     } else {
-        // Editor preview: a headlight term gives the sphere its form while the
-        // baked irradiance determines its colour.
-        result = probeColor * (0.30 + 0.70 * ndv);
+        // Editor preview: tone-map the HDR irradiance so bright probes do not
+        // clip to solid white and dark probes stay distinguishable.
+        vec3 c = max(probeColor, vec3(0.0));
+        c = c / (1.0 + c);
+        // A headlight term gives the sphere its form while the baked
+        // irradiance determines its colour.
+        result = c * (0.30 + 0.70 * ndv);
         result += vec3(1.0) * pow(1.0 - ndv, 3.0) * 0.08;
     }
     outColor = vec4(result, 1.0);
@@ -5026,11 +5278,14 @@ void main() {
             glBindVertexArray(0);
         }
 
-        const float sphereRadius = std::max(0.05f, iconGizmoSize * 0.75f);
+        // Probe preview spheres use their own viewport size setting instead
+        // of following the probe's influence radius / bake distance.
+        const float previewSphereRadius = std::max(0.05f, probeGizmoSize);
 
         auto drawPreviewSphere = [&](const kVec3 &center, kTextureCube *cube,
-                                     const kVec3 &fallbackColor)
+                                     const kVec3 &fallbackColor, float radius)
         {
+            const float sphereRadius = std::max(0.05f, radius);
             kMat4 model(1.0f);
             model[0][0] = sphereRadius;
             model[1][1] = sphereRadius;
@@ -5092,11 +5347,11 @@ void main() {
         const kVec3 reflectionWireColor(0.35f, 0.75f, 1.0f);
         // Before the first bake there is no irradiance/cubemap to display. Use
         // a muted probe-type tint so the sphere remains a visible placeholder.
-        const kVec3 lightFallbackColor(0.38f, 0.35f, 0.28f);
+        const kVec3 lightFallbackColor(0.22f, 0.22f, 0.22f);
         const kVec3 reflectionFallbackColor(0.26f, 0.34f, 0.42f);
 
-        std::function<void(kObject *, bool)> walk;
-        walk = [&](kObject *node, bool ancestorActive)
+        std::function<void(kObject *, bool, bool)> walk;
+        walk = [&](kObject *node, bool ancestorActive, bool ancestorProbesVisible)
         {
             if (node == nullptr)
                 return;
@@ -5105,38 +5360,51 @@ void main() {
                 return;
 
             node->calculateModelMatrix();
+            bool probesVisible = ancestorProbesVisible;
 
-            if (dynamic_cast<kLightProbeGroup *>(node) != nullptr ||
-                dynamic_cast<kReflectionProbeGroup *>(node) != nullptr)
+            if (kLightProbeGroup *lightGroup = dynamic_cast<kLightProbeGroup *>(node))
             {
                 renderObjectGizmo(world, node);
+                probesVisible = probesVisible && lightGroup->getProbesVisible();
+            }
+            else if (kReflectionProbeGroup *reflectionGroup =
+                         dynamic_cast<kReflectionProbeGroup *>(node))
+            {
+                renderObjectGizmo(world, node);
+                probesVisible = probesVisible && reflectionGroup->getProbesVisible();
             }
             else if (kLightProbe *lightProbe = dynamic_cast<kLightProbe *>(node))
             {
-                const kVec3 center = lightProbe->getGlobalPosition();
-                const kVec3 color = lightProbe->isBaked()
-                                        ? lightProbe->getBakedIrradiance()
-                                        : lightFallbackColor;
-                drawPreviewSphere(center, nullptr, color);
-                drawInfluenceRadius(center, lightProbe->getInfluenceRadius(),
-                                    lightWireColor);
+                if (probesVisible)
+                {
+                    const kVec3 center = lightProbe->getGlobalPosition();
+                    const kVec3 color = lightProbe->isBaked()
+                                            ? lightProbe->getBakedIrradiance()
+                                            : lightFallbackColor;
+                    const float radius = lightProbe->getInfluenceRadius();
+                    drawPreviewSphere(center, nullptr, color, previewSphereRadius);
+                    drawInfluenceRadius(center, radius, lightWireColor);
+                }
             }
             else if (kReflectionProbe *reflectionProbe =
                          dynamic_cast<kReflectionProbe *>(node))
             {
-                const kVec3 center = reflectionProbe->getGlobalPosition();
-                kTextureCube *cube = reflectionProbe->isBaked()
-                                         ? reflectionProbe->getBakedCubemap()
-                                         : nullptr;
-                drawPreviewSphere(center, cube, reflectionFallbackColor);
-                drawInfluenceRadius(center, reflectionProbe->getInfluenceRadius(),
-                                    reflectionWireColor);
+                if (probesVisible)
+                {
+                    const kVec3 center = reflectionProbe->getGlobalPosition();
+                    kTextureCube *cube = reflectionProbe->isBaked()
+                                             ? reflectionProbe->getBakedCubemap()
+                                             : nullptr;
+                    const float radius = reflectionProbe->getInfluenceRadius();
+                    drawPreviewSphere(center, cube, reflectionFallbackColor, previewSphereRadius);
+                    drawInfluenceRadius(center, radius, reflectionWireColor);
+                }
             }
 
             for (kObject *child : node->getChildren())
-                walk(child, active);
+                walk(child, active, probesVisible);
         };
-        walk(scene->getRootNode(), true);
+        walk(scene->getRootNode(), true, true);
 
         driver->setDepthTest(true);
         driver->setDepthWrite(true);

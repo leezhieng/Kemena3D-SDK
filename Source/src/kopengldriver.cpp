@@ -654,6 +654,50 @@ namespace kemena
         glGetTexImage(GL_TEXTURE_2D, mipLevel, GL_RGB, GL_FLOAT, pixels);
     }
 
+    bool kOpenGLDriver::readTexture2DRGBAFloat(uint32_t id, int width, int height,
+                                               std::vector<float> &out)
+    {
+        if (id == 0 || width <= 0 || height <= 0)
+            return false;
+        out.resize((size_t)width * (size_t)height * 4);
+        GLint prevTexture = 0;
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTexture);
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(id));
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_FLOAT, out.data());
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTexture));
+        return true;
+    }
+
+    bool kOpenGLDriver::readTexture2DDepthFloat(uint32_t id, int width, int height,
+                                                std::vector<float> &out)
+    {
+        if (id == 0 || width <= 0 || height <= 0)
+            return false;
+        out.resize((size_t)width * (size_t)height);
+        GLint prevTexture = 0;
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTexture);
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(id));
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glGetTexImage(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT, GL_FLOAT, out.data());
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTexture));
+        return true;
+    }
+
+    bool kOpenGLDriver::writeTexture2DRGBAFloat(uint32_t id, int width, int height,
+                                                const float *rgba)
+    {
+        if (id == 0 || width <= 0 || height <= 0 || rgba == nullptr)
+            return false;
+        GLint prevTexture = 0;
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTexture);
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(id));
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_FLOAT, rgba);
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTexture));
+        return true;
+    }
+
     void kOpenGLDriver::readPixelsRGBA(int x, int y, uint8_t &r, uint8_t &g, uint8_t &b, uint8_t &a)
     {
         uint8_t pixel[4] = {0, 0, 0, 0};

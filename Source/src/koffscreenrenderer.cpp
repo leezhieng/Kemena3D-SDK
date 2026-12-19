@@ -777,6 +777,7 @@ void main()
         shader->setValue("material.ambient",   mesh->getMaterial()->getAmbientColor());
         shader->setValue("material.diffuse",   mesh->getMaterial()->getDiffuseColor());
         shader->setValue("material.specular",  mesh->getMaterial()->getSpecularColor());
+        shader->setValue("material.emissive",  mesh->getMaterial()->getEmissiveColor());
         shader->setValue("material.shininess", mesh->getMaterial()->getShininess());
         shader->setValue("material.metallic",  mesh->getMaterial()->getMetallic());
         shader->setValue("material.roughness", mesh->getMaterial()->getRoughness());
@@ -844,8 +845,8 @@ void main()
         // set up — keep it 0 unless we actually have a shadow map this draw.
         shader->setValue("cascadeCount",     shadowsOn ? shadowCascadeCount : 0);
         shader->setValue("shadowResolution", (float)shadowResolution);
-        shader->setValue("shadowBias",       scene ? scene->getShadowBias()       : 0.0006f);
-        shader->setValue("shadowNormalBias", scene ? scene->getShadowNormalBias() : 0.0015f);
+        shader->setValue("shadowBias",       scene ? scene->getShadowBias()       : 0.0f);
+        shader->setValue("shadowNormalBias", scene ? scene->getShadowNormalBias() : 0.0003f);
         shader->setValue("shadowNormalOffset", scene ? scene->getShadowNormalOffset() : 1.5f);
         shader->setValue("shadowSoftness",   scene ? scene->getShadowSoftness()   : 1.5f);
         shader->setValue("cascadeSplits",

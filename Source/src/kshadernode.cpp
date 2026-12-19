@@ -897,6 +897,7 @@ kString kShaderCompiler::fragmentPreamble(const kShaderGraph& g, const kShaderNo
          "    float shininess;\n"
          "    float metallic;\n"
          "    float roughness;\n"
+         "    vec3  emissive;\n"
          "};\n\n";
 
     if (needsLights)

@@ -48,6 +48,10 @@ TINYGLTF_GIT    = "https://github.com/syoyo/tinygltf.git"
 TINYGLTF_TAG    = "v3.0.0"
 MINIAUDIO_GIT   = "https://github.com/mackron/miniaudio.git"
 MINIAUDIO_TAG   = "0.11.25"
+# OpenCL headers. Android devices expose OpenCL through their vendor runtime
+# (loaded dynamically via dlopen), so only the Khronos headers are vendored.
+OPENCL_HEADERS_GIT = "https://github.com/KhronosGroup/OpenCL-Headers.git"
+OPENCL_HEADERS_TAG = "v2025.07.22"
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -127,6 +131,36 @@ def clone_git(name, repo, dest: Path, *, branch=None, revision=None):
 # ---------------------------------------------------------------------------
 # Android NDK CMake wrapper
 # ---------------------------------------------------------------------------
+def _norm_cmake_path(value: str) -> str:
+    try:
+        return Path(value).resolve().as_posix().lower()
+    except (OSError, RuntimeError, ValueError):
+        return value.replace("\\", "/").rstrip("/").lower()
+
+def cmake_cache_is_current(cache_file: Path, srcdir: Path, build_dir: Path) -> bool:
+    """Return True when CMakeCache.txt was generated for this source/build path.
+
+    If the repository folder was renamed or moved, the cached paths point at
+    the old location and CMake refuses to configure. Callers remove such stale
+    build folders and let CMake regenerate them.
+    """
+    try:
+        lines = cache_file.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    want_src = _norm_cmake_path(str(srcdir))
+    want_bin = _norm_cmake_path(str(build_dir))
+    found_src = None
+    found_bin = None
+    for line in lines:
+        if line.startswith("CMAKE_HOME_DIRECTORY:INTERNAL="):
+            found_src = line.split("=", 1)[1].strip()
+        elif line.startswith("CMAKE_CACHEFILE_DIR:INTERNAL="):
+            found_bin = line.split("=", 1)[1].strip()
+    if found_src is None or found_bin is None:
+        return False
+    return _norm_cmake_path(found_src) == want_src and _norm_cmake_path(found_bin) == want_bin
+
 def cmake_android(srcdir: Path, build_dir: Path, abi: str, ndk: str,
                   extra_args: str = "", build_type: str = "Release"):
     """Configure and build a CMake project for Android."""
@@ -134,6 +168,11 @@ def cmake_android(srcdir: Path, build_dir: Path, abi: str, ndk: str,
     if not toolchain.exists():
         die(f"Android toolchain not found: {toolchain}")
 
+    cache_file = build_dir / "CMakeCache.txt"
+    if cache_file.exists() and not cmake_cache_is_current(cache_file, srcdir, build_dir):
+        print(f"[CLEAN] Removing stale Android CMake cache in '{build_dir}' "
+              "(source/build path changed).")
+        rmtree(build_dir)
     ensure_dir(build_dir)
     run(
         f'cmake -S "{srcdir}" -B "{build_dir}" '
@@ -191,10 +230,11 @@ def build_recast(args):
 def fetch_header_only():
     """Download header-only libraries (no compilation needed)."""
     for name, repo, branch, rev in [
-        ("glm",       GLM_GIT,       None, GLM_TAG),
-        ("stb",       STB_GIT,       None, STB_REV),
-        ("tinygltf",  TINYGLTF_GIT,  None, TINYGLTF_TAG),
-        ("miniaudio", MINIAUDIO_GIT, None, MINIAUDIO_TAG),
+        ("glm",       GLM_GIT,            None, GLM_TAG),
+        ("stb",       STB_GIT,            None, STB_REV),
+        ("tinygltf",  TINYGLTF_GIT,       None, TINYGLTF_TAG),
+        ("miniaudio", MINIAUDIO_GIT,      None, MINIAUDIO_TAG),
+        ("opencl",    OPENCL_HEADERS_GIT, None, OPENCL_HEADERS_TAG),
     ]:
         dest = DEPS / name
         clone_git(name, repo, dest, branch=branch, revision=rev)

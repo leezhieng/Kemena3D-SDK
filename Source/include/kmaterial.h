@@ -148,6 +148,12 @@ namespace kemena
         void setSpecularColor(kVec3 color);
 
         /**
+         * @brief Sets the emissive colour (added on top of any emissive map).
+         * @param color RGB emissive colour. Black (0,0,0) means no emission.
+         */
+        void setEmissiveColor(kVec3 color);
+
+        /**
          * @brief Sets the Phong shininess exponent.
          * @param value Shininess exponent (higher = tighter highlights).
          */
@@ -182,6 +188,12 @@ namespace kemena
          * @return RGB specular colour.
          */
         kVec3 getSpecularColor();
+
+        /**
+         * @brief Returns the emissive colour.
+         * @return RGB emissive colour.
+         */
+        kVec3 getEmissiveColor();
 
         /**
          * @brief Returns the Phong shininess exponent.
@@ -285,6 +297,7 @@ namespace kemena
         kVec3  ambientColor  = kVec3(1.0f, 1.0f, 1.0f); ///< Ambient surface colour.
         kVec3  diffuseColor  = kVec3(1.0f, 1.0f, 1.0f); ///< Diffuse surface colour.
         kVec3  specularColor = kVec3(1.0f, 1.0f, 1.0f); ///< Specular surface colour.
+        kVec3  emissiveColor = kVec3(0.0f, 0.0f, 0.0f); ///< Emissive surface colour (black = none).
         float shininess  = 32.0f; ///< Phong shininess exponent.
         float metallic   = 0.0f;  ///< PBR metallic factor.
         float roughness  = 0.5f;  ///< PBR roughness factor.

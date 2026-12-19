@@ -5,6 +5,13 @@ namespace kemena
 {
     static constexpr float K_PI = 3.14159265358979323846f;
 
+    // Map a local [0,1]² UV into an atlas chart rectangle. Used to author the
+    // second (lightmap) UV channel with non-overlapping, gutter-padded charts.
+    static inline kVec2 atlasUV(const kVec2 &local, float x0, float y0, float x1, float y1)
+    {
+        return kVec2(x0 + local.x * (x1 - x0), y0 + local.y * (y1 - y0));
+    }
+
     // -----------------------------------------------------------------------
     // Plane  —  1×1 quad in XZ, normal = +Y
     // -----------------------------------------------------------------------
@@ -26,10 +33,17 @@ namespace kemena
         for (int i = 0; i < 4; i++)
             mesh->addNormal(kVec3(0.0f, 1.0f, 0.0f));
 
-        mesh->addUV(kVec2(0.0f, 0.0f));
-        mesh->addUV(kVec2(1.0f, 0.0f));
-        mesh->addUV(kVec2(0.0f, 1.0f));
-        mesh->addUV(kVec2(1.0f, 1.0f));
+        static const kVec2 planeUVs[4] = {
+            kVec2(0.0f, 0.0f), kVec2(1.0f, 0.0f),
+            kVec2(0.0f, 1.0f), kVec2(1.0f, 1.0f)
+        };
+        for (int i = 0; i < 4; i++)
+        {
+            mesh->addUV(planeUVs[i]);
+            // Single-quad chart: inset slightly so lightmap filtering can't
+            // bleed across the atlas border.
+            mesh->addLightmapUV(atlasUV(planeUVs[i], 0.02f, 0.02f, 0.98f, 0.98f));
+        }
 
         mesh->addIndex(0); mesh->addIndex(2); mesh->addIndex(1);
         mesh->addIndex(1); mesh->addIndex(2); mesh->addIndex(3);
@@ -73,6 +87,19 @@ namespace kemena
             for (int i = 0; i < 4; i++) mesh->addNormal(faces[f].n);
             for (int i = 0; i < 4; i++) mesh->addUV(uvs[i]);
 
+            // Lightmap UV2: 3×2 atlas, one chart per cube face with gutters.
+            const int   col   = f % 3;
+            const int   row   = f / 3;
+            const float pad   = 0.02f;
+            const float cellW = 1.0f / 3.0f;
+            const float cellH = 1.0f / 2.0f;
+            const float x0    = col * cellW + pad;
+            const float x1    = (col + 1) * cellW - pad;
+            const float y0    = row * cellH + pad;
+            const float y1    = (row + 1) * cellH - pad;
+            for (int i = 0; i < 4; i++)
+                mesh->addLightmapUV(atlasUV(uvs[i], x0, y0, x1, y1));
+
             uint32_t b = (uint32_t)(f * 4);
             mesh->addIndex(b+0); mesh->addIndex(b+1); mesh->addIndex(b+2);
             mesh->addIndex(b+1); mesh->addIndex(b+3); mesh->addIndex(b+2);
@@ -107,7 +134,11 @@ namespace kemena
 
                 mesh->addVertex(kVec3(nx * radius, ny * radius, nz * radius));
                 mesh->addNormal(kVec3(nx, ny, nz));
-                mesh->addUV(kVec2((float)l / slices, (float)s / stacks));
+                const kVec2 uv((float)l / slices, (float)s / stacks);
+                mesh->addUV(uv);
+                // Lat-long chart is already non-overlapping (the seam column is
+                // duplicated); reuse it as the lightmap chart with an inset.
+                mesh->addLightmapUV(atlasUV(uv, 0.02f, 0.02f, 0.98f, 0.98f));
             }
         }
 
@@ -151,10 +182,13 @@ namespace kemena
             mesh->addVertex(kVec3(nx * radius, -halfH, nz * radius));
             mesh->addNormal(kVec3(nx, 0.0f, nz));
             mesh->addUV(kVec2(u, 0.0f));
+            // Lightmap UV2: side strip occupies the left portion of the atlas.
+            mesh->addLightmapUV(atlasUV(kVec2(u, 0.0f), 0.02f, 0.02f, 0.46f, 0.98f));
 
             mesh->addVertex(kVec3(nx * radius, halfH, nz * radius));
             mesh->addNormal(kVec3(nx, 0.0f, nz));
             mesh->addUV(kVec2(u, 1.0f));
+            mesh->addLightmapUV(atlasUV(kVec2(u, 1.0f), 0.02f, 0.02f, 0.46f, 0.98f));
         }
         for (int i = 0; i < slices; i++)
         {
@@ -167,12 +201,15 @@ namespace kemena
         }
 
         // Cap helper: adds center + rim verts and fan indices
-        auto addCap = [&](float y, float normalY, bool flipWinding)
+        auto addCap = [&](float y, float normalY, bool flipWinding,
+                          float lmX0, float lmY0, float lmX1, float lmY1)
         {
             uint32_t centerIdx = (uint32_t)mesh->getVertexCount();
             mesh->addVertex(kVec3(0.0f, y, 0.0f));
             mesh->addNormal(kVec3(0.0f, normalY, 0.0f));
             mesh->addUV(kVec2(0.5f, 0.5f));
+            // Lightmap UV2: each cap gets its own square chart on the right.
+            mesh->addLightmapUV(atlasUV(kVec2(0.5f, 0.5f), lmX0, lmY0, lmX1, lmY1));
 
             for (int i = 0; i <= slices; i++)
             {
@@ -181,7 +218,9 @@ namespace kemena
                 float cz = std::sin(theta);
                 mesh->addVertex(kVec3(cx * radius, y, cz * radius));
                 mesh->addNormal(kVec3(0.0f, normalY, 0.0f));
-                mesh->addUV(kVec2(cx * 0.5f + 0.5f, cz * 0.5f + 0.5f));
+                const kVec2 capUV(cx * 0.5f + 0.5f, cz * 0.5f + 0.5f);
+                mesh->addUV(capUV);
+                mesh->addLightmapUV(atlasUV(capUV, lmX0, lmY0, lmX1, lmY1));
             }
 
             for (int i = 0; i < slices; i++)
@@ -193,8 +232,10 @@ namespace kemena
             }
         };
 
-        addCap(-halfH, -1.0f, false); // bottom — (center,a,b) cross product → -Y ✓
-        addCap( halfH,  1.0f, true);  // top   — needs flip for (center,b,a) → +Y ✓
+        // Lightmap UV2 atlas: side strip on the left, two cap squares stacked
+        // on the right (bottom cap lower, top cap upper) — no overlaps.
+        addCap(-halfH, -1.0f, false, 0.50f, 0.02f, 0.96f, 0.48f); // bottom — (center,a,b) cross product → -Y ✓
+        addCap( halfH,  1.0f, true,  0.50f, 0.52f, 0.96f, 0.98f); // top   — needs flip for (center,b,a) → +Y ✓
 
         mesh->generateTangents();
         mesh->generateVbo();
@@ -248,7 +289,10 @@ namespace kemena
 
                 mesh->addVertex(kVec3(nx * radius, yOffset + ny * radius, nz * radius));
                 mesh->addNormal(kVec3(nx, ny, nz));
-                mesh->addUV(kVec2((float)l / slices, (float)s / (totalRings - 1)));
+                const kVec2 uv((float)l / slices, (float)s / (totalRings - 1));
+                mesh->addUV(uv);
+                // Lat-long chart (seam column duplicated) reused as lightmap UV2.
+                mesh->addLightmapUV(atlasUV(uv, 0.02f, 0.02f, 0.98f, 0.98f));
             }
         }
 

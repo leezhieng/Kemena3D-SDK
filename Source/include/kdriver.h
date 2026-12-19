@@ -667,6 +667,35 @@ namespace kemena
         virtual void readTexture2DRGB(uint32_t id, int mipLevel, float *pixels) = 0;
 
         /**
+         * @brief Reads a 2D colour texture (RGBA8 or RGBA16F) as RGBA float data.
+         *
+         * Returns false when the backend cannot perform the readback; callers
+         * fall back to GPU-shader implementations.
+         */
+        virtual bool readTexture2DRGBAFloat(uint32_t id, int width, int height,
+                                            std::vector<float> &out)
+        {
+            (void)id; (void)width; (void)height; (void)out;
+            return false;
+        }
+
+        /** @brief Reads a 2D depth texture as normalized float depth values. */
+        virtual bool readTexture2DDepthFloat(uint32_t id, int width, int height,
+                                             std::vector<float> &out)
+        {
+            (void)id; (void)width; (void)height; (void)out;
+            return false;
+        }
+
+        /** @brief Replaces an RGBA16F colour texture's pixels from float RGBA data. */
+        virtual bool writeTexture2DRGBAFloat(uint32_t id, int width, int height,
+                                             const float *rgba)
+        {
+            (void)id; (void)width; (void)height; (void)rgba;
+            return false;
+        }
+
+        /**
          * @brief Reads a single pixel from the currently-bound framebuffer.
          *
          * Uses the bottom-left origin convention (OpenGL standard).

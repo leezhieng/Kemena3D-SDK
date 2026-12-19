@@ -79,6 +79,13 @@ OPUS_GIT      = "https://github.com/xiph/opus.git"
 OPUS_TAG      = "v1.5.2"
 OPUSFILE_GIT  = "https://github.com/xiph/opusfile.git"
 OPUSFILE_TAG  = "v0.12"
+# OpenCL headers + Khronos reference ICD loader. The SDK resolves OpenCL
+# entry points dynamically at runtime, so these are vendored for the CL
+# headers and so executables can ship a loader when the system has none.
+OPENCL_HEADERS_GIT = "https://github.com/KhronosGroup/OpenCL-Headers.git"
+OPENCL_HEADERS_TAG = "v2025.07.22"
+OPENCL_ICD_GIT     = "https://github.com/KhronosGroup/OpenCL-ICD-Loader.git"
+OPENCL_ICD_TAG     = "v2025.07.22"
 
 # ------------------------------------------------------------------------
 # Utilities
@@ -194,12 +201,47 @@ def is_multi_config(generator: str) -> bool:
     """Return True for generators that support multiple configurations (VS, Xcode)."""
     return generator.startswith("Visual Studio") or generator == "Xcode"
 
+def _norm_cmake_path(value: str) -> str:
+    try:
+        return Path(value).resolve().as_posix().lower()
+    except (OSError, RuntimeError, ValueError):
+        return value.replace("\\", "/").rstrip("/").lower()
+
+def cmake_cache_is_current(cache_file: Path, srcdir: Path, build_dir: Path) -> bool:
+    """Return True when CMakeCache.txt was generated for this source/build path.
+
+    If the repository folder was renamed or moved, the cached paths point at
+    the old location and CMake refuses to configure. Callers remove such stale
+    build folders and let CMake regenerate them.
+    """
+    try:
+        lines = cache_file.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    want_src = _norm_cmake_path(str(srcdir))
+    want_bin = _norm_cmake_path(str(build_dir))
+    found_src = None
+    found_bin = None
+    for line in lines:
+        if line.startswith("CMAKE_HOME_DIRECTORY:INTERNAL="):
+            found_src = line.split("=", 1)[1].strip()
+        elif line.startswith("CMAKE_CACHEFILE_DIR:INTERNAL="):
+            found_bin = line.split("=", 1)[1].strip()
+    if found_src is None or found_bin is None:
+        return False
+    return _norm_cmake_path(found_src) == want_src and _norm_cmake_path(found_bin) == want_bin
+
 def build_with_cmake(name: str, srcdir: Path, build_mode: str, args: str, generator: str):
     cmakelists = srcdir / "CMakeLists.txt"
     if not cmakelists.exists():
         die(f"{name}: CMakeLists.txt not found in '{srcdir}'.")
     print(f"[CMAKE] Building {name} ({build_mode}) with {generator}")
     build_dir = srcdir / f"build_{build_mode}"
+    cache_file = build_dir / "CMakeCache.txt"
+    if cache_file.exists() and not cmake_cache_is_current(cache_file, srcdir, build_dir):
+        print(f"[CLEAN] {name}: removing stale CMake cache in '{build_dir}' "
+              "(source/build path changed).")
+        rmtree(build_dir)
     ensure_dir(build_dir)
     # Configure — only single-config generators need CMAKE_BUILD_TYPE at configure
     # time; multi-config ones (VS, Xcode) select it via --config at build time.
@@ -571,6 +613,36 @@ def main():
     # GLM (header-only)
     # --------------------------------------------------------------------
     clone_git("GLM", "v1.0.1", GLM_GIT, ROOT / "glm", revision=GLM_TAG)
+
+    # --------------------------------------------------------------------
+    # OpenCL headers + Khronos ICD loader
+    # --------------------------------------------------------------------
+    # The SDK loads OpenCL dynamically (OpenCL.dll / libOpenCL.so), so there
+    # is no compile-time link against an OpenCL SDK. The Khronos headers are
+    # vendored for SDK consumers, and the reference ICD loader is built so
+    # it can be shipped alongside executables when no system loader exists.
+    clone_git("OpenCL-Headers", OPENCL_HEADERS_TAG, OPENCL_HEADERS_GIT,
+              ROOT / "opencl", revision=OPENCL_HEADERS_TAG)
+    clone_git("OpenCL-ICD-Loader", OPENCL_ICD_TAG, OPENCL_ICD_GIT,
+              ROOT / "opencl-icd", revision=OPENCL_ICD_TAG)
+    opencl_icd_src = ROOT / "opencl-icd"
+    opencl_icd_flags = (
+        f'-DOPENCL_ICD_LOADER_HEADERS_DIR="{(ROOT / "opencl").as_posix()}" '
+        "-DOPENCL_ICD_LOADER_BUILD_SHARED_LIBS=ON "
+        "-DOPENCL_ICD_LOADER_BUILD_TESTING=OFF "
+        "-DENABLE_OPENCL_LAYERS=OFF "
+        "-DBUILD_TESTING=OFF"
+    )
+    if compiler in ("1", "2"):
+        # Force /MD so the loader CRT matches every other static dependency.
+        opencl_icd_flags += " -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL"
+        build_with_cmake("OpenCL ICD Loader", opencl_icd_src, "Debug",   opencl_icd_flags, generator)
+        build_with_cmake("OpenCL ICD Loader", opencl_icd_src, "Release", opencl_icd_flags, generator)
+    else:
+        cc = f'-DCMAKE_C_COMPILER="{GCC_PATH}"'
+        build_with_cmake("OpenCL ICD Loader", opencl_icd_src, "Debug",   f"{cc} {opencl_icd_flags}", generator)
+        build_with_cmake("OpenCL ICD Loader", opencl_icd_src, "Release", f"{cc} {opencl_icd_flags}", generator)
+    print("[OK] OpenCL headers and ICD loader ready.")
 
     # --------------------------------------------------------------------
     # GLEW (built from source)

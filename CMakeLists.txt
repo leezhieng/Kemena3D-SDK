@@ -187,6 +187,19 @@ target_include_directories(Kemena3DSDK
         ${CMAKE_CURRENT_SOURCE_DIR}/Dependencies/recast/dist/include/recastnavigation
 )
 
+# OpenCL headers (vendored by download_dep.py / download_dep_android.py).
+# The SDK resolves OpenCL entry points dynamically at runtime (OpenCL.dll /
+# libOpenCL.so), so there is no link-time dependency; the headers are exposed
+# to consumers that want the standard CL declarations.
+set(OPENCL_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Dependencies/opencl"
+    CACHE PATH "Path to OpenCL headers (contains CL/cl.h)")
+if(EXISTS "${OPENCL_INCLUDE_DIR}/CL/cl.h")
+    target_include_directories(Kemena3DSDK PUBLIC "${OPENCL_INCLUDE_DIR}")
+    message(STATUS "Kemena3D SDK: OpenCL headers at ${OPENCL_INCLUDE_DIR}")
+else()
+    message(STATUS "Kemena3D SDK: OpenCL headers not found at ${OPENCL_INCLUDE_DIR} (runtime loader still used)")
+endif()
+
 # Link directories (per-config)
 link_directories(
     ${CMAKE_CURRENT_SOURCE_DIR}/Dependencies/sdl/build_$<CONFIG>
@@ -531,6 +544,43 @@ install(TARGETS Kemena3DSDK
     RUNTIME DESTINATION lib
     PUBLIC_HEADER DESTINATION include/kemena
 )
+
+# ---------------------------------------------------------------------------
+# OpenCL dependency: CL headers + optional Khronos ICD loader.
+# Fetched/built by download_dep*.py; installed alongside the SDK so consumers
+# have the CL headers and a loader that can ship next to executables.
+# ---------------------------------------------------------------------------
+if(EXISTS "${OPENCL_INCLUDE_DIR}/CL/cl.h")
+    install(DIRECTORY "${OPENCL_INCLUDE_DIR}/CL/"
+        DESTINATION include/CL FILES_MATCHING PATTERN "*.h*")
+endif()
+
+set(OPENCL_ICD_LOADER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Dependencies/opencl-icd"
+    CACHE PATH "Path to the OpenCL ICD Loader source/build tree")
+set(_opencl_loader_dbg
+    "${OPENCL_ICD_LOADER_DIR}/build_Debug/Debug/OpenCL.dll"
+    "${OPENCL_ICD_LOADER_DIR}/build_Debug/Debug/libOpenCL.dylib"
+    "${OPENCL_ICD_LOADER_DIR}/build_Debug/OpenCL.dll"
+    "${OPENCL_ICD_LOADER_DIR}/build_Debug/libOpenCL.dll"
+    "${OPENCL_ICD_LOADER_DIR}/build_Debug/libOpenCL.so"
+    "${OPENCL_ICD_LOADER_DIR}/build_Debug/libOpenCL.dylib")
+set(_opencl_loader_rel
+    "${OPENCL_ICD_LOADER_DIR}/build_Release/Release/OpenCL.dll"
+    "${OPENCL_ICD_LOADER_DIR}/build_Release/Release/libOpenCL.dylib"
+    "${OPENCL_ICD_LOADER_DIR}/build_Release/OpenCL.dll"
+    "${OPENCL_ICD_LOADER_DIR}/build_Release/libOpenCL.dll"
+    "${OPENCL_ICD_LOADER_DIR}/build_Release/libOpenCL.so"
+    "${OPENCL_ICD_LOADER_DIR}/build_Release/libOpenCL.dylib")
+foreach(_opencl_loader IN LISTS _opencl_loader_dbg)
+    if(EXISTS "${_opencl_loader}")
+        install(FILES "${_opencl_loader}" DESTINATION lib CONFIGURATIONS Debug)
+    endif()
+endforeach()
+foreach(_opencl_loader IN LISTS _opencl_loader_rel)
+    if(EXISTS "${_opencl_loader}")
+        install(FILES "${_opencl_loader}" DESTINATION lib CONFIGURATIONS Release)
+    endif()
+endforeach()
 
 # Headers (always into Output/include)
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/Dependencies/imgui/

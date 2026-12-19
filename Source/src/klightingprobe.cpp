@@ -13,10 +13,24 @@ namespace kemena
         setGizmoShape(kGizmoShape::GIZMO_SHAPE_CUBE);
     }
 
+    void kLightProbeGroup::setProbeSize(float value)
+    {
+        probeSize = std::max(0.05f, value);
+        // Keep the existing child probes in sync so the probe spheres and their
+        // influence radius reflect the new group probe size immediately.
+        for (kObject *child : getChildren())
+        {
+            if (kLightProbe *probe = dynamic_cast<kLightProbe *>(child))
+                probe->setInfluenceRadius(probeSize);
+        }
+    }
+
     json kLightProbeGroup::serialize()
     {
         json data = kObject::serialize();
         data["type"] = "light_probe_group";
+        data["probe_size"] = probeSize;
+        data["probes_visible"] = probesVisible;
         return data;
     }
 
@@ -59,10 +73,24 @@ namespace kemena
         setGizmoShape(kGizmoShape::GIZMO_SHAPE_CUBE);
     }
 
+    void kReflectionProbeGroup::setProbeSize(float value)
+    {
+        probeSize = std::max(0.05f, value);
+        // Keep the existing child probes in sync so the probe spheres and their
+        // influence radius reflect the new group probe size immediately.
+        for (kObject *child : getChildren())
+        {
+            if (kReflectionProbe *probe = dynamic_cast<kReflectionProbe *>(child))
+                probe->setInfluenceRadius(probeSize);
+        }
+    }
+
     json kReflectionProbeGroup::serialize()
     {
         json data = kObject::serialize();
         data["type"] = "reflection_probe_group";
+        data["probe_size"] = probeSize;
+        data["probes_visible"] = probesVisible;
         return data;
     }
 
