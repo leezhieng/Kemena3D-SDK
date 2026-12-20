@@ -170,6 +170,24 @@ namespace kemena
         void setSurfaceOffset(float offset);
 
         /**
+         * @brief Returns whether the decal fades across its projection depth.
+         *
+         * Disabled by default. When enabled, each fragment's alpha falls off
+         * linearly with its distance from the projector along the projection
+         * direction: fully opaque at the projector and fully transparent at
+         * the far face of the projection volume. The fade is applied in the
+         * material shader, so it also works with a custom .mat assigned to the
+         * decal.
+         */
+        bool getFadeByDistance() const;
+
+        /**
+         * @brief Enables or disables projection-depth alpha fading.
+         * @param enabled True to fade the decal toward the far face of its volume.
+         */
+        void setFadeByDistance(bool enabled);
+
+        /**
          * @brief Serialises this decal node to JSON.
          *
          * Delegates to kObject::serialize() (transform, children, material UUID,
@@ -203,6 +221,7 @@ namespace kemena
         uint32_t vbo = 0; ///< Vertex position buffer (world space).
         uint32_t uvbo = 0; ///< Vertex UV buffer.
         uint32_t nbo = 0;  ///< Vertex normal buffer (world space).
+        uint32_t cbo = 0;  ///< Vertex fade-colour buffer (projection-depth alpha).
         uint32_t ebo = 0;  ///< Index buffer.
         size_t indexCount = 0; ///< Number of indices in the generated mesh.
 
@@ -210,6 +229,7 @@ namespace kemena
         std::vector<kVec3> positions;
         std::vector<kVec3> normals;
         std::vector<kVec2> uvs;
+        std::vector<kVec3> colors; ///< Projection-depth fade factor (RGB = alpha).
         std::vector<uint32_t> indices;
 
         // --- Projection parameters -------------------------------------------
@@ -219,6 +239,7 @@ namespace kemena
         uint32_t projLayerMask = 0xFFFFFFFFu;          ///< Layers this decal projects onto (all by default).
         float surfaceOffset = 0.01f;                   ///< Pull-back toward the projector.
         kString decalShaderType = "flat";              ///< Built-in shader choice.
+        bool   fadeByDistance = false;                 ///< Fade alpha across projection depth (off by default).
         kMaterial *iconMaterial = nullptr;             ///< Editor gizmo billboard material (not owned/serialised).
 
         // --- Rebuild tracking -------------------------------------------------

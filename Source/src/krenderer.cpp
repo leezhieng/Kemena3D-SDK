@@ -2277,7 +2277,17 @@ void main()
                         }
                     }
 
+                    // Projection-depth fade: the generated geometry stores a
+                    // per-vertex fade factor (1 at the projector, 0 at the far
+                    // face of the volume) in the vertex-colour slot; the
+                    // material shader multiplies it into alpha when enabled.
+                    // Disabled by default; the flag is reset after the draw so
+                    // meshes sharing this shader program never inherit it.
+                    shader->setValue("decalFadeEnabled", decal->getFadeByDistance());
+
                     decal->draw();
+
+                    shader->setValue("decalFadeEnabled", false);
 
                     // Unbind material + param units.
                     for (int k = paramTexUnit - 1; k >= 0; --k)

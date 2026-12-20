@@ -79,6 +79,12 @@ namespace kemena
                 collectSceneMeshes(child, out);
         }
 
+        /// Mixes one integer into a running FNV-style hash.
+        void hashUint(uint64_t &h, uint32_t v)
+        {
+            h ^= (uint64_t)v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        }
+
         /// Mixes one float into a running FNV-style hash.
         void hashFloat(uint64_t &h, float v)
         {
@@ -87,12 +93,29 @@ namespace kemena
             h ^= (uint64_t)bits + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
         }
 
-        /// Hashes every mesh's world transform so a dynamic decal follows the
-        /// surfaces it projects onto.
+        /// Effective layer mask of a node: its own mask OR'd with every
+        /// ancestor's. Imported models and prefabs are hierarchies, and the
+        /// editor's Layer picker is commonly set on the root — a decal must
+        /// treat the descendant meshes as belonging to that layer too.
+        uint32_t effectiveLayerMask(kObject *node)
+        {
+            uint32_t mask = 0;
+            for (kObject *cur = node; cur != nullptr; cur = cur->getParent())
+                mask |= cur->getLayerMask();
+            return mask;
+        }
+
+        /// Hashes every mesh's world transform and every node's layer/active
+        /// state so a dynamic decal follows the surfaces it projects onto —
+        /// including layer changes, which change which meshes are eligible
+        /// targets (a parent layer change affects all descendant meshes).
         void hashSceneGeometry(kObject *node, uint64_t &h)
         {
             if (node == nullptr)
                 return;
+
+            hashUint(h, node->getActive() ? 1u : 0u);
+            hashUint(h, node->getLayerMask());
 
             if (node->getType() == kNodeType::NODE_TYPE_MESH)
             {
@@ -126,12 +149,13 @@ namespace kemena
         if (kDriver *driver = kDriver::getCurrent())
         {
             if (ebo)  driver->deleteBuffer(ebo);
+            if (cbo)  driver->deleteBuffer(cbo);
             if (nbo)  driver->deleteBuffer(nbo);
             if (uvbo) driver->deleteBuffer(uvbo);
             if (vbo)  driver->deleteBuffer(vbo);
             if (vao)  driver->deleteVertexArray(vao);
         }
-        vao = vbo = uvbo = nbo = ebo = 0;
+        vao = vbo = uvbo = nbo = cbo = ebo = 0;
         indexCount = 0;
     }
 
@@ -163,6 +187,13 @@ namespace kemena
         nbo = driver->createBuffer();
         driver->uploadVertexBuffer(nbo, normals.data(), normals.size() * sizeof(kVec3));
         driver->setVertexAttribFloat(3, 3, sizeof(kVec3), 0);
+
+        // Projection-depth fade factor carried in the vertex-colour slot
+        // (location 1), which the material shaders already pass through as
+        // vertexColor -> v_color.
+        cbo = driver->createBuffer();
+        driver->uploadVertexBuffer(cbo, colors.data(), colors.size() * sizeof(kVec3));
+        driver->setVertexAttribFloat(1, 3, sizeof(kVec3), 0);
 
         ebo = driver->createBuffer();
         driver->uploadIndexBuffer(ebo, indices.data(), indices.size() * sizeof(uint32_t));
@@ -221,6 +252,7 @@ namespace kemena
         positions.clear();
         normals.clear();
         uvs.clear();
+        colors.clear();
         indices.clear();
 
         if (scene == nullptr)
@@ -263,7 +295,9 @@ namespace kemena
                 continue;
 
             // Layer filter: skip meshes that share no layer with this decal.
-            if ((mesh->getLayerMask() & projLayerMask) == 0u)
+            // Ancestor layer masks count so a model/prefab root assigned to a
+            // layer takes its child meshes with it.
+            if ((effectiveLayerMask(mesh) & projLayerMask) == 0u)
                 continue;
 
             mesh->calculateModelMatrix();
@@ -345,9 +379,16 @@ namespace kemena
                     const float nlen = glm::length(n);
                     n = (nlen > 1e-5f) ? (n / nlen) : faceNormal;
 
+                    // Projection-depth fade: 1 at the projector (near face),
+                    // linearly falling to 0 at the far face of the volume.
+                    const float depth = glm::clamp(
+                        glm::dot(cv.pos - origin, dirWorld) / worldDistance, 0.0f, 1.0f);
+                    const float fade = 1.0f - depth;
+
                     positions.push_back(p);
                     normals.push_back(n);
                     uvs.push_back(kVec2(u, v));
+                    colors.push_back(kVec3(fade));
                 }
 
                 for (size_t k = 1; k + 1 < polyIn.size(); ++k)
@@ -500,6 +541,16 @@ namespace kemena
         markGeometryDirty();
     }
 
+    bool kDecal::getFadeByDistance() const
+    {
+        return fadeByDistance;
+    }
+
+    void kDecal::setFadeByDistance(bool enabled)
+    {
+        fadeByDistance = enabled;
+    }
+
     json kDecal::serialize()
     {
         // Delegate to the base so transform, children, scripts (full format),
@@ -512,6 +563,7 @@ namespace kemena
         data["decal_offset"] = surfaceOffset;
         data["decal_shader"] = decalShaderType;
         data["decal_layers"] = projLayerMask;
+        data["decal_fade"] = fadeByDistance;
         return data;
     }
 }

@@ -39,6 +39,7 @@ before the decal intersects any surface.
 | **Project Size**   | Width (X) and height (Y) of the rectangular cross-section.                  |
 | **Project Layers** | Multi-select filter: only meshes on the chosen object layers are projected onto (all layers by default). |
 | **Surface Offset** | Pulls the generated fragments back toward the projector so they do not z-fight with the surface underneath. |
+| **Fade By Distance** | When enabled, fades each fragment's alpha according to its depth in the projection volume — fully opaque at the projector, fully transparent at the far face. Disabled by default. |
 | **Shader**         | Built-in material used when no `.mat` is assigned: Flat (unlit), PBR, or Phong. |
 | **Material**       | A `.mat` asset whose albedo/alpha map is the decal artwork.                 |
 | **Rebuild**        | Forces a re-projection of the geometry.                                     |
@@ -65,16 +66,16 @@ rolls the texture.
 * Clipping uses a 6-plane (Sutherland–Hodgman) clip of each scene triangle
   against the projection box; positions and normals are interpolated at the
   crossings.
-* Only the decal-specific parameters are serialised (`decal_dir`,
-  `decal_distance`, `decal_size`, `decal_offset`, `decal_shader`); the polygon
-  mesh is always regenerated on load.
+* Only the decal-specific parameters are serialised (`decal_offset`,
+  `decal_shader`, `decal_layers`, `decal_fade`); the polygon mesh is always
+  regenerated on load.
 * `kScene::getMeshesRef()` provides a non-copying mesh list for the projection
   rebuild hot path.
 
 ## Scripting
 
 `kDecal` exposes the projection parameters through the usual getters/setters
-(`getProjectionDirection`/`setProjectionDirection`,
-`getProjectionDistance`/`setProjectionDistance`,
-`getProjectionSize`/`setProjectionSize`, `getSurfaceOffset`/`setSurfaceOffset`)
+(`getProjectionLayerMask`/`setProjectionLayerMask`,
+`getSurfaceOffset`/`setSurfaceOffset`,
+`getFadeByDistance`/`setFadeByDistance`)
 and `markGeometryDirty()` to force a re-projection.
