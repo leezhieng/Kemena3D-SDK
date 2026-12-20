@@ -126,16 +126,6 @@ inline float3 sample_cone(float3 axis, float cosMaxAngle, float u1, float u2)
                      axis * cosTheta);
 }
 
-inline float3 cube_direction(int face, float u, float v)
-{
-    if (face == 0) return normalize((float3)(1.0f, -v, -u));
-    if (face == 1) return normalize((float3)(-1.0f, -v, u));
-    if (face == 2) return normalize((float3)(u, 1.0f, v));
-    if (face == 3) return normalize((float3)(u, -1.0f, -v));
-    if (face == 4) return normalize((float3)(u, -v, 1.0f));
-    return normalize((float3)(-u, -v, -1.0f));
-}
-
 )CLC"
 R"CLC(
 // ---------------------------------------------------------------------------
@@ -1093,45 +1083,6 @@ __kernel void bake_light_probes(
     atomic_add_f(&accR[pi], radiance.x);
     atomic_add_f(&accG[pi], radiance.y);
     atomic_add_f(&accB[pi], radiance.z);
-}
-
-// ---------------------------------------------------------------------------
-// Reflection probe
-// ---------------------------------------------------------------------------
-__kernel void bake_reflection_probe(
-    SCENE_PARAMS,
-    int envMode,
-    int size, int samples, int bounces, int probeIndex,
-    float px, float py, float pz,
-    __global float *accR,
-    __global float *accG,
-    __global float *accB)
-{
-    int gid = (int)get_global_id(0);
-    int s = gid % samples;
-    int tid = gid / samples;
-    int faceSize = size * size;
-    int face = tid / faceSize;
-    int rem = tid % faceSize;
-    int x = rem % size;
-    int y = rem / size;
-    if (face >= 6)
-        return;
-
-    uint texelSeed = hash_seed(0x5245464cu + (uint)face,
-                               (uint)(x + y * size), (uint)probeIndex);
-    float2 jitter = qmc2((uint)s, 0, texelSeed);
-    float u = 2.0f * (((float)x + jitter.x) / (float)size) - 1.0f;
-    float v = 1.0f - 2.0f * (((float)y + jitter.y) / (float)size);
-    float3 dir = cube_direction(face, u, v);
-    uint rngState = hash_seed(texelSeed, (uint)s, 0x2222u);
-    float3 pos = (float3)(px, py, pz);
-    float3 radiance = trace_radiance_path(SCENE_ARGS, envMode,
-                                          pos, dir, bounces,
-                                          (uint)s, texelSeed, 2, &rngState);
-    atomic_add_f(&accR[tid], radiance.x);
-    atomic_add_f(&accG[tid], radiance.y);
-    atomic_add_f(&accB[tid], radiance.z);
 }
 
 // ---------------------------------------------------------------------------

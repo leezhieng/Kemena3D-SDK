@@ -206,6 +206,7 @@ namespace kemena
         {
             bool ssao = false;            ///< Screen-space ambient occlusion.
             bool ssr = false;             ///< Screen-space reflections.
+            bool ssrPlanarReflection = false; ///< Pseudo planar reflection in the SSR pass.
             bool ssgi = false;            ///< Screen-space diffuse global illumination.
             bool hdr = false;             ///< HDR tone mapping (ACES) with exposure.
             float exposure = 1.0f;        ///< HDR exposure multiplier.
@@ -347,7 +348,7 @@ namespace kemena
 
             bool anyEnabled() const
             {
-                return ssao || ssr || ssgi || hdr || toneMap ||
+                return ssao || ssr || ssrPlanarReflection || ssgi || hdr || toneMap ||
                        contactShadows || bloom || lensFlare || lensDirt || waterDrops ||
                        depthOfField || motionBlur || fogScattering ||
                        refraction || subsurface || vignette || fisheye ||
@@ -894,6 +895,12 @@ namespace kemena
         int fboGIWidth = 0, fboGIHeight = 0;  ///< SSGI target dimensions.
         uint32_t fboSSR = 0, fboTexSSR = 0;   ///< SSR pass target.
         int fboSSRWidth = 0, fboSSRHeight = 0;///< SSR target dimensions.
+        // Per-pixel material reflectivity mask used to limit SSR to metallic /
+        // smooth materials (PBR metallic & roughness). Rendered when SSR is on.
+        uint32_t fboSSRMask = 0, fboTexSSRMask = 0; ///< SSR material mask target.
+        uint32_t rboSSRMaskDepth = 0;                ///< Depth attachment for the mask pass.
+        int fboSSRMaskWidth = 0, fboSSRMaskHeight = 0; ///< Mask target dimensions.
+        kShader *ssrMaskShader = nullptr;            ///< Mask pass shader (material metallic/roughness).
         uint32_t fboAO = 0, fboTexAO = 0;     ///< SSAO pass target.
         int fboAOWidth = 0, fboAOHeight = 0;  ///< SSAO target dimensions.
         uint32_t fboBloomA = 0, fboTexBloomA = 0; ///< Bloom target A (bright / final blur).
@@ -922,6 +929,7 @@ namespace kemena
         uint32_t screenPostFinalFbo = 0;         ///< FBO returned by the post pass this frame.
         uint32_t screenPostFinalTex = 0;         ///< Texture returned by the post pass this frame.
         kCamera *screenPostCamera = nullptr;     ///< Camera of the last render() call.
+        kScene *screenPostScene = nullptr;       ///< Scene rendered by the last render() call.
         float postAutoExposureCurrent = 1.0f;    ///< Smoothed HDR exposure used by the post pass.
         float lastRenderDeltaTime = 0.016f;      ///< Last frame delta, for adaptation.
         kMat4 lastPostViewMatrix = kMat4(1.0f);       ///< Previous post-pass camera view.
@@ -930,6 +938,22 @@ namespace kemena
         kVec3 screenPostSunDirection = kVec3(0.0f, -1.0f, 0.0f); ///< Light travel direction.
         kVec3 screenPostSunColor = kVec3(1.0f, 1.0f, 1.0f);      ///< Sun diffuse * power.
         float screenPostTime = 0.0f;                  ///< Accumulated time for animated lens effects.
+
+        // ---- Real-time planar reflection (per frame) ----------------------
+        // Rendered before the main pass by a hidden mirror camera (kCamera's
+        // planarReflectionCamera) through an offscreen renderer. The shaders
+        // sample the resulting texture projectively on surfaces near the
+        // camera's reflector plane.
+        class kOffscreenRenderer *planarReflectionRenderer = nullptr;
+        uint32_t planarReflectionTexture = 0;
+        bool     planarReflectionActive = false;
+        kMat4    planarReflectionViewProjection = kMat4(1.0f);
+        kVec3    planarReflectionPlanePoint = kVec3(0.0f);
+        kVec3    planarReflectionPlaneNormal = kVec3(0.0f, 1.0f, 0.0f);
+        float    planarReflectionClip = 0.05f;
+
+        /** @brief Renders the planar reflection into the mirror camera target. */
+        void renderPlanarReflection(kWorld *world, kScene *scene, int width, int height);
 
         // ---- Baked lighting probes (collected once per render()) ----
         struct CachedLightProbe
@@ -945,12 +969,24 @@ namespace kemena
             uint32_t cubemapTexture = 0;
             float influenceRadius = 0.0f;
             uint32_t affectLayerMask = 0xFFFFFFFFu;
+            /// World-space AABB of the owning reflection probe group volume
+            /// (unit cube scaled by the group's transform). Meshes inside it
+            /// use the group's probes even when outside a probe's influence
+            /// radius.
+            bool  hasGroupBox = false;
+            kVec3 groupMin = kVec3(0.0f);
+            kVec3 groupMax = kVec3(0.0f);
         };
         std::vector<CachedLightProbe> lightProbeCache;
         std::vector<CachedReflectionProbe> reflectionProbeCache;
 
         /** @brief Recursively collects active baked light/reflection probes. */
         void collectLightingProbes(kObject *node, bool ancestorActive);
+
+        /** @brief Renders the per-pixel SSR reflectivity mask for the post scene. */
+        void renderSSRMaterialMask(int viewWidth, int viewHeight);
+        /** @brief Recursively draws lit meshes into the SSR material mask target. */
+        void renderSceneGraphSSRMask(kObject *node);
 
         int fboWidth = 0, fboHeight = 0; ///< Current screen-buffer FBO dimensions in pixels.
 

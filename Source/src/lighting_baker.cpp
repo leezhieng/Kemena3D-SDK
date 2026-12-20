@@ -2,10 +2,14 @@
 #include "lighting_opencl.h"
 #include "lighting_denoise_scale.h"
 
+#include "kdriver.h"
 #include "klight.h"
 #include "klightingprobe.h"
 #include "kmaterial.h"
 #include "kmesh.h"
+#include "kobject.h"
+#include "koffscreenrenderer.h"
+#include "kscene.h"
 
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
@@ -960,13 +964,6 @@ namespace
         kVec3 position = kVec3(0.0f);
     };
 
-    struct ReflectionProbeTarget
-    {
-        kReflectionProbe *probe = nullptr;
-        kVec3 position = kVec3(0.0f);
-        kString uuid;
-    };
-
     // ------------------------------------------------------------------
     // Direct lighting (next-event estimation)
     // ------------------------------------------------------------------
@@ -1277,22 +1274,6 @@ namespace
         }
         return radiance;
     }
-
-    kVec3 cubeDirection(int face, float u, float v)
-    {
-        switch (face)
-        {
-        case 0: return glm::normalize(kVec3(1.0f, -v, -u));   // +X
-        case 1: return glm::normalize(kVec3(-1.0f, -v, u));   // -X
-        case 2: return glm::normalize(kVec3(u, 1.0f, v));     // +Y
-        case 3: return glm::normalize(kVec3(u, -1.0f, -v));   // -Y
-        case 4: return glm::normalize(kVec3(u, -v, 1.0f));    // +Z
-        case 5: return glm::normalize(kVec3(-u, -v, -1.0f));  // -Z
-        default: return kVec3(0.0f, 0.0f, 1.0f);
-        }
-    }
-
-    const char *kFaceSuffix[6] = {"_px", "_nx", "_py", "_ny", "_pz", "_nz"};
 
     // ------------------------------------------------------------------
     // Nearest point on a 2D triangle (returns barycentric coordinates).
@@ -2984,131 +2965,6 @@ namespace
         }
     }
 
-    void bakeReflectionProbes(const SceneBakeData &data, const LightingBakeSettings &settings,
-                              const std::vector<ReflectionProbeTarget> &targets,
-                              const fs::path &projectPath,
-                              lightingcl::OpenClBaker *clBaker,
-                              LightingBakeResult &result,
-                              const LightingBakeProgressFn &progress,
-                              const std::atomic<bool> *cancel)
-    {
-        const int size = std::clamp(settings.reflectionProbeResolution, 8, 256);
-        const int samples = std::max(1, settings.reflectionProbeSamples);
-        const int bounces = std::max(1, settings.lightBounces);
-        const fs::path dir = projectPath / "Library" / "Lighting" / "Probes";
-        std::error_code ec;
-        fs::create_directories(dir, ec);
-
-        const size_t total = targets.size();
-        for (size_t pi = 0; pi < total; ++pi)
-        {
-            if (cancel && cancel->load())
-                return;
-
-            const ReflectionProbeTarget &target = targets[pi];
-            const kVec3 pos = target.position;
-            const kString base = "Library/Lighting/Probes/" +
-                                 (target.uuid.empty() ? ("probe_" + std::to_string(pi))
-                                                      : target.uuid);
-
-            bool wroteFaces = false;
-            if (clBaker && clBaker->isReady())
-            {
-                std::vector<glm::vec4> faces;
-                if (clBaker->bakeReflectionProbe(pos, size, samples, bounces, faces, cancel))
-                {
-                    for (int face = 0; face < 6; ++face)
-                    {
-                        std::vector<uint8_t> pixels((size_t)size * size * 3);
-                        for (int y = 0; y < size; ++y)
-                        {
-                            for (int x = 0; x < size; ++x)
-                            {
-                                const glm::vec4 &c = faces[(size_t)face * size * size +
-                                                           (size_t)y * size + x];
-                                const size_t o = ((size_t)y * size + x) * 3;
-                                pixels[o + 0] = (uint8_t)std::lround(srgbEncode(c.x) * 255.0f);
-                                pixels[o + 1] = (uint8_t)std::lround(srgbEncode(c.y) * 255.0f);
-                                pixels[o + 2] = (uint8_t)std::lround(srgbEncode(c.z) * 255.0f);
-                            }
-                        }
-                        const std::string faceFile = base + kFaceSuffix[face] + ".png";
-                        const fs::path absFile = projectPath / fs::path(faceFile);
-                        if (!stbi_write_png(absFile.string().c_str(), size, size, 3,
-                                            pixels.data(), size * 3))
-                        {
-                            result.warnings.push_back("Failed to write reflection probe face '" +
-                                                      absFile.string() + "'.");
-                        }
-                    }
-                    wroteFaces = true;
-                }
-                else if (cancel && cancel->load())
-                {
-                    return;
-                }
-                else
-                {
-                    result.warnings.push_back("OpenCL reflection probe bake failed (" +
-                                              clBaker->lastError() +
-                                              "); falling back to legacy CPU.");
-                }
-            }
-
-            if (!wroteFaces)
-            {
-                for (int face = 0; face < 6; ++face)
-                {
-                    if (cancel && cancel->load())
-                        return;
-
-                    std::vector<uint8_t> pixels((size_t)size * size * 3);
-                    for (int y = 0; y < size; ++y)
-                    {
-                        for (int x = 0; x < size; ++x)
-                        {
-                            const uint32_t texelSeed = hashSeed(0x5245464cu + (uint32_t)face,
-                                                                (uint32_t)(x + y * size),
-                                                                (uint32_t)pi);
-                            kVec3 totalRadiance(0.0f);
-                            for (int s = 0; s < samples; ++s)
-                            {
-                                const kVec2 jitter = qmc2((uint32_t)s, 0, texelSeed);
-                                const float u = 2.0f * (((float)x + jitter.x) / (float)size) - 1.0f;
-                                const float v = 1.0f - 2.0f * (((float)y + jitter.y) / (float)size);
-                                const kVec3 dir = cubeDirection(face, u, v);
-                                BakeRng rng(hashSeed(texelSeed, (uint32_t)s, 0x2222u));
-                                totalRadiance += traceRadiancePath(data, pos, dir, bounces,
-                                                                   EnvMode::Reflection,
-                                                                   (uint32_t)s, texelSeed, 2, rng);
-                            }
-                            const kVec3 c = totalRadiance / (float)samples;
-                            const size_t o = ((size_t)y * size + x) * 3;
-                            pixels[o + 0] = (uint8_t)std::lround(srgbEncode(c.r) * 255.0f);
-                            pixels[o + 1] = (uint8_t)std::lround(srgbEncode(c.g) * 255.0f);
-                            pixels[o + 2] = (uint8_t)std::lround(srgbEncode(c.b) * 255.0f);
-                        }
-                    }
-
-                    const std::string faceFile = base + kFaceSuffix[face] + ".png";
-                    const fs::path absFile = projectPath / fs::path(faceFile);
-                    if (!stbi_write_png(absFile.string().c_str(), size, size, 3,
-                                        pixels.data(), size * 3))
-                    {
-                        result.warnings.push_back("Failed to write reflection probe face '" +
-                                                  absFile.string() + "'.");
-                    }
-                }
-            }
-
-            result.reflectionProbes.push_back({target.probe, base, size});
-
-            if (progress)
-                progress(0.86f + 0.14f * ((float)(pi + 1) / (float)std::max<size_t>(total, 1)),
-                         "Reflection probe " + std::to_string(pi + 1) + "/" + std::to_string(total));
-        }
-    }
-
 } // namespace
 
 // ----------------------------------------------------------------------
@@ -3122,7 +2978,6 @@ struct LightingBakeJob::Impl
     std::vector<BakeLight> lights;
     std::vector<ReceiverSnapshot> receivers;
     std::vector<LightProbeTarget> lightProbes;
-    std::vector<ReflectionProbeTarget> reflectionProbes;
     EnvironmentLight env;
     bool includeSkyInProbes = false;
 };
@@ -3333,10 +3188,6 @@ namespace
         {
             job.lightProbes.push_back({probe, probe->getGlobalPosition()});
         }
-        else if (kReflectionProbe *probe = dynamic_cast<kReflectionProbe *>(node))
-        {
-            job.reflectionProbes.push_back({probe, probe->getGlobalPosition(), probe->getUuid()});
-        }
 
         for (kObject *child : node->getChildren())
             collectSceneSnapshot(child, active, effectiveStatic, job,
@@ -3487,7 +3338,7 @@ LightingBakeResult runLightingBakeJob(LightingBakeJob &job,
     // implementation when OpenCL or the requested device is unavailable.
     lightingcl::OpenClBaker clBaker;
     lightingcl::OpenClBaker *clBakerPtr = nullptr;
-    if (settings.bakeLightmaps || settings.bakeLightProbes || settings.bakeReflectionProbes)
+    if (settings.bakeLightmaps || settings.bakeLightProbes)
     {
         const lightingcl::OpenClScene clScene = buildOpenClScene(data);
         const int requested = (settings.bakeDevice == (int)LightingBakeDevice::GPU) ? 1 : 0;
@@ -3574,25 +3425,6 @@ LightingBakeResult runLightingBakeJob(LightingBakeJob &job,
         }
     }
 
-    if (settings.bakeReflectionProbes)
-    {
-        if (cancelled())
-        {
-            result.success = false;
-            result.warnings.push_back("Lighting bake cancelled.");
-            return result;
-        }
-        report(0.86f, "Baking reflection probes...");
-        bakeReflectionProbes(data, settings, impl.reflectionProbes, impl.projectPath,
-                             clBakerPtr, result, progress, cancel);
-        if (cancelled())
-        {
-            result.success = false;
-            result.warnings.push_back("Lighting bake cancelled.");
-            return result;
-        }
-    }
-
     report(1.0f, "Finalizing lighting bake...");
     result.success = true;
     return result;
@@ -3647,6 +3479,62 @@ LightingBakeResult bakeStaticLighting(kScene *scene,
 
     result = runLightingBakeJob(*job, progress, cancel);
     if (result.success)
+    {
         applyLightingBakeResult(*job, result);
+
+        // Reflection probes are rendered through six 90-degree cameras once
+        // the lightmap data is available; they are never path traced. This
+        // requires a live graphics context, so skip in headless builds.
+        if (settings.bakeReflectionProbes && kDriver::getCurrent() != nullptr)
+        {
+            std::vector<kReflectionProbe *> probes;
+            std::function<void(kObject *)> collectProbes = [&](kObject *node)
+            {
+                if (node == nullptr)
+                    return;
+                if (kReflectionProbe *probe = dynamic_cast<kReflectionProbe *>(node))
+                    probes.push_back(probe);
+                for (kObject *child : node->getChildren())
+                    collectProbes(child);
+            };
+            collectProbes(scene->getRootNode());
+
+            const int probeResolution = std::clamp(settings.reflectionProbeResolution, 32, 4096);
+            for (size_t i = 0; i < probes.size(); ++i)
+            {
+                kReflectionProbe *probe = probes[i];
+                if (probe == nullptr)
+                    continue;
+                probe->calculateModelMatrix();
+                const kString base = "Library/Lighting/Probes/" +
+                                     (probe->getUuid().empty()
+                                          ? ("probe_" + std::to_string(i))
+                                          : probe->getUuid());
+                bool staticMeshesOnly = true;
+                for (kObject *parentNode = probe->getParent(); parentNode != nullptr;
+                     parentNode = parentNode->getParent())
+                {
+                    if (kReflectionProbeGroup *group =
+                            dynamic_cast<kReflectionProbeGroup *>(parentNode))
+                    {
+                        staticMeshesOnly = group->getStaticMeshOnly();
+                        break;
+                    }
+                }
+                const bool captured =
+                    renderCubemapFaces(nullptr, scene, probe->getGlobalPosition(),
+                                       probeResolution, base, projectPath, nullptr,
+                                       &result.warnings, staticMeshesOnly);
+                if (!captured)
+                {
+                    result.warnings.push_back("Reflection probe capture failed for '" +
+                                              std::string(base) + "'.");
+                    continue;
+                }
+                probe->setCubemapBasePath(base);
+                result.reflectionProbes.push_back({probe, base, probeResolution});
+            }
+        }
+    }
     return result;
 }

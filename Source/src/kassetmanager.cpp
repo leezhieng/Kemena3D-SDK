@@ -439,21 +439,66 @@ static bool readResourceFile(const kString &resourceName, std::vector<char> &out
         faces.push_back(fileNameBack);
 
         kDriver *driver = kDriver::getCurrent();
+        if (driver == nullptr)
+            return nullptr;
 
-        // Load all 6 faces into memory first
+        // Load all 6 faces into memory first. The flip flag is a sticky global
+        // shared with loadTexture2D(); cube faces are stored with row 0 as the
+        // top of the face (+Y up), which is exactly what the GL cubemap upload
+        // expects when no vertical flip is applied.
+        stbi_set_flip_vertically_on_load(false);
         int width = 0, height = 0, nrChannels = 0;
+        bool facesValid = true;
         const void *faceData[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
         for (unsigned int i = 0; i < faces.size(); i++)
         {
-            unsigned char *data = stbi_load(faces[i].c_str(), &width, &height, &nrChannels, 0);
+            int fw = 0, fh = 0, fc = 0;
+            // Force 3 channels: createTextureCube uploads with GL_RGB. Decoding
+            // an RGBA PNG to 4 channels here would make glTexImage2D read past
+            // the pixel buffer.
+            unsigned char *data = stbi_load(faces[i].c_str(), &fw, &fh, &fc, 3);
+            if (data && fw > 0 && fh > 0)
+            {
+                if (i == 0)
+                {
+                    width = fw;
+                    height = fh;
+                    nrChannels = fc;
+                }
+                else if (fw != width || fh != height)
+                {
+                    // A cubemap is incomplete when faces differ in size.
+                    stbi_image_free(data);
+                    data = nullptr;
+                }
+            }
+            else if (data)
+            {
+                stbi_image_free(data);
+                data = nullptr;
+            }
             if (data)
             {
                 faceData[i] = data;
             }
             else
             {
+                facesValid = false;
                 std::cout << "Cubemap tex failed to load at path: " << faces[i] << std::endl;
             }
+        }
+
+        // Never return a kTextureCube for a missing/corrupt face: the holder
+        // would mark the probe as baked and sampling the incomplete GL cube
+        // returns black, silently replacing the environment reflection.
+        if (!facesValid || width <= 0 || height <= 0)
+        {
+            for (int i = 0; i < 6; ++i)
+                if (faceData[i])
+                    stbi_image_free((unsigned char *)faceData[i]);
+            std::cout << "Cubemap load aborted (missing/invalid faces): "
+                      << textureName << std::endl;
+            return nullptr;
         }
 
         unsigned int textureID = driver->createTextureCube(width, height, faceData, true);
@@ -462,6 +507,9 @@ static bool readResourceFile(const kString &resourceName, std::vector<char> &out
         for (int i = 0; i < 6; ++i)
             if (faceData[i])
                 stbi_image_free((unsigned char *)faceData[i]);
+
+        if (textureID == 0)
+            return nullptr;
 
         kTextureCube *newTexture = new kTextureCube();
         newTexture->setType(kTextureType::TEX_TYPE_CUBE);

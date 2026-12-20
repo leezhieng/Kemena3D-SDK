@@ -110,11 +110,22 @@ namespace kemena
         bool getProbesVisible() const { return probesVisible; }
         void setProbesVisible(bool value) { probesVisible = value; }
 
+        /**
+         * @brief When true, only static meshes are rendered into this group's
+         *        reflection probe cubemaps during baking.
+         *
+         * Dynamic/non-static meshes are skipped so the captured environment
+         * reflects the baked static scene instead of transient objects.
+         */
+        bool getStaticMeshOnly() const { return staticMeshOnly; }
+        void setStaticMeshOnly(bool value) { staticMeshOnly = value; }
+
         json serialize() override;
 
     private:
         float probeSize = 4.0f;
         bool probesVisible = true;
+        bool staticMeshOnly = true;
     };
 
     /**

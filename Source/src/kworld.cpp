@@ -973,6 +973,13 @@ namespace kemena
             cam->setFOV(obj.value("fov", 60.0f));
             cam->setNearClip(obj.value("near_clip", 0.1f));
             cam->setFarClip(obj.value("far_clip", 1000.0f));
+            cam->setPlanarReflection(obj.value("planar_reflection", false));
+            cam->setPlanarReflectStatic(obj.value("planar_reflect_static", true));
+            cam->setPlanarReflectDynamic(obj.value("planar_reflect_dynamic", true));
+            cam->setPlanarReflectorDirection(
+                jvec3xyz(obj, "planar_reflector_direction", kVec3(0.0f, 1.0f, 0.0f)));
+            cam->setPlanarReflectorDistance(obj.value("planar_reflector_distance", 1.0f));
+            cam->setPlanarClip(obj.value("planar_clip", 0.05f));
             if (obj.contains("screen_effects") && obj["screen_effects"].is_object())
             {
                 const auto &fx = obj["screen_effects"];
@@ -983,6 +990,7 @@ namespace kemena
                 effects.ssaoRadius = fx.value("ssao_radius", 0.6f);
                 effects.ssaoIntensity = fx.value("ssao_intensity", 1.2f);
                 effects.ssr = fx.value("ssr", false);
+                effects.ssrPlanarReflection = fx.value("ssr_planar_reflection", false);
                 effects.ssrMaxDistance = fx.value("ssr_max_distance", 25.0f);
                 effects.ssrSteps = fx.value("ssr_steps", 32);
                 effects.ssgi = fx.value("ssgi", false);

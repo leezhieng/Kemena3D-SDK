@@ -14,19 +14,128 @@
 #include "klight.h"
 #include "kmaterial.h"
 #include "ktexture.h"
+#include "ktexturecube.h"
 #include "kshader.h"
 #include "kobject.h"
+#include "klightingprobe.h"
 #include "kassetmanager.h"
 
 #include "stb_image_write.h"
 
+#include <glm/gtc/quaternion.hpp>
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 
 namespace kemena
 {
+    namespace
+    {
+        // A mesh is effectively static when it or an ancestor node is marked
+        // static — the same rule kRenderer uses for lightmap eligibility.
+        bool meshIsEffectivelyStatic(kObject *node)
+        {
+            for (kObject *n = node; n != nullptr; n = n->getParent())
+            {
+                if (n->getStatic())
+                    return true;
+            }
+            return false;
+        }
+
+        // World-space AABB of a reflection probe group's authored volume
+        // (local [-0.5, 0.5]^3 transformed by the group). Mirrors kRenderer.
+        void reflectionProbeGroupWorldBox(kObject *group, kVec3 &bmin, kVec3 &bmax)
+        {
+            bmin = kVec3(1e30f);
+            bmax = kVec3(-1e30f);
+            if (group == nullptr)
+            {
+                bmin = bmax = kVec3(0.0f);
+                return;
+            }
+            group->calculateModelMatrix();
+            const kMat4 world = group->getModelMatrixWorld();
+            for (int ix = 0; ix < 2; ++ix)
+                for (int iy = 0; iy < 2; ++iy)
+                    for (int iz = 0; iz < 2; ++iz)
+                    {
+                        const kVec3 local(ix ? 0.5f : -0.5f,
+                                          iy ? 0.5f : -0.5f,
+                                          iz ? 0.5f : -0.5f);
+                        const kVec4 wp = world * kVec4(local, 1.0f);
+                        bmin = glm::min(bmin, kVec3(wp.x, wp.y, wp.z));
+                        bmax = glm::max(bmax, kVec3(wp.x, wp.y, wp.z));
+                    }
+        }
+
+        // Oblique near-plane clipping (Lengyel) for OpenGL clip space.
+        // worldPlane: xyz = plane normal pointing into the visible half-space,
+        // w = plane offset with equation dot(n, p) + w = 0.
+        kMat4 obliqueProjectionMatrix(const kMat4 &proj, const kMat4 &view,
+                                      const kVec4 &worldPlane)
+        {
+            const kVec3 nRaw(worldPlane.x, worldPlane.y, worldPlane.z);
+            const float nLen = glm::length(nRaw);
+            if (nLen < 1e-6f)
+                return proj;
+            const kVec3 nWorld = nRaw / nLen;
+            const float dWorld = worldPlane.w / nLen;
+            const kVec3 planePointWorld = -nWorld * dWorld;
+
+            // View matrix is rigid, so the upper 3x3 is the inverse-transpose
+            // needed to move a normal into view space.
+            const kMat3 viewRot(view);
+            const kVec3 nView = glm::normalize(viewRot * nWorld);
+            const kVec3 pView = kVec3(view * kVec4(planePointWorld, 1.0f));
+            const kVec4 planeView(nView, -glm::dot(nView, pView));
+
+            const float fx = proj[0][0];
+            const float fy = proj[1][1];
+            // GL perspective: proj[2][2] = -(f+n)/(f-n), proj[3][2] = -2fn/(f-n).
+            const float f = proj[3][2] / (proj[2][2] + 1.0f);
+            if (std::abs(fx) < 1e-8f || std::abs(fy) < 1e-8f ||
+                !std::isfinite(f) || f <= 0.0f)
+                return proj;
+
+            const float sx = (planeView.x > 0.0f) ? 1.0f
+                           : ((planeView.x < 0.0f) ? -1.0f : 0.0f);
+            const float sy = (planeView.y > 0.0f) ? 1.0f
+                           : ((planeView.y < 0.0f) ? -1.0f : 0.0f);
+            const kVec4 q(sx / fx, sy / fy, -1.0f, 1.0f / f);
+            const float denom = glm::dot(planeView, q);
+            if (!(denom > 1e-6f))
+                return proj;
+
+            const float k = 2.0f / denom;
+            kMat4 out = proj;
+            out[0][2] = k * planeView.x;
+            out[1][2] = k * planeView.y;
+            out[2][2] = k * planeView.z + 1.0f;
+            out[3][2] = k * planeView.w;
+            return out;
+        }
+
+        // Whether a mesh's world bounds overlap an axis-aligned box.
+        bool meshOverlapsBox(kMesh *mesh, const kVec3 &bmin, const kVec3 &bmax)
+        {
+            const kAABB mb = mesh->getWorldAABB();
+            if (mb.isValid())
+            {
+                return !(mb.max.x < bmin.x || mb.min.x > bmax.x ||
+                         mb.max.y < bmin.y || mb.min.y > bmax.y ||
+                         mb.max.z < bmin.z || mb.min.z > bmax.z);
+            }
+            const kVec3 c = mesh->getGlobalPosition();
+            return c.x >= bmin.x && c.x <= bmax.x &&
+                   c.y >= bmin.y && c.y <= bmax.y &&
+                   c.z >= bmin.z && c.z <= bmax.z;
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Minimal inline white shader — fallback when no asset manager is set.
     // Once setAssetManager() is called the real shaders are loaded from
@@ -87,8 +196,8 @@ void main() {}
     // Construction / destruction
     // -----------------------------------------------------------------------
 
-    kOffscreenRenderer::kOffscreenRenderer(int width, int height)
-        : width(width), height(height)
+    kOffscreenRenderer::kOffscreenRenderer(int width, int height, int supersampling)
+        : width(width), height(height), ssaaScale(std::clamp(supersampling, 1, 4))
     {
         driver = kDriver::getCurrent();
         createFBO();
@@ -96,6 +205,11 @@ void main() {}
 
     kOffscreenRenderer::~kOffscreenRenderer()
     {
+        if (planarMirrorRenderer)
+        {
+            delete planarMirrorRenderer;
+            planarMirrorRenderer = nullptr;
+        }
         destroyFBO();
         if (shadowTexArray) { driver->deleteFBOTexture(shadowTexArray); shadowTexArray = 0; }
         if (shadowFbo)      { driver->deleteFramebuffer(shadowFbo);     shadowFbo      = 0; }
@@ -106,6 +220,19 @@ void main() {}
     void kOffscreenRenderer::setAssetManager(kAssetManager *am)
     {
         assetManager = am;
+    }
+
+    void kOffscreenRenderer::setSupersampling(int scale)
+    {
+        const int clamped = std::clamp(scale, 1, 4);
+        if (clamped == ssaaScale)
+            return;
+        ssaaScale = clamped;
+        if (driver != nullptr && fbo != 0)
+        {
+            destroyFBO();
+            createFBO();
+        }
     }
 
     void kOffscreenRenderer::ensureBuiltinShader()
@@ -251,7 +378,8 @@ void main()
         if (node->getType() == kNodeType::NODE_TYPE_MESH)
         {
             kMesh *mesh = static_cast<kMesh *>(node);
-            if (mesh->getLoaded() && mesh->getVisible() && mesh->getCastShadow())
+            if (mesh->getLoaded() && mesh->getVisible() && mesh->getCastShadow() &&
+                meshPassesCaptureFilter(node))
             {
                 shader->setValue("lightSpaceMatrix", lightSpace);
                 shader->setValue("modelMatrix",      mesh->getModelMatrixWorld());
@@ -408,20 +536,172 @@ void main()
     }
 
     // -----------------------------------------------------------------------
-    // render — full scene
+    // Baked reflection probes
     // -----------------------------------------------------------------------
 
-    void kOffscreenRenderer::render(kWorld *world, kScene *scene, kCamera *camera)
+    void kOffscreenRenderer::collectReflectionProbes(kObject *node, bool ancestorActive)
     {
-        if (!driver || !scene || !camera || !fbo) return;
+        if (!node) return;
+        const bool active = ancestorActive && node->getActive();
+        if (!active) return;
+        node->calculateModelMatrix();
 
-        GLint savedVP[4];
-        glGetIntegerv(GL_VIEWPORT, savedVP);
-
-        // Shadow depth pass — must run before binding the colour FBO since it
-        // changes the bound framebuffer and viewport.
-        if (scene->getShadowsEnabled())
+        if (kReflectionProbe *reflection = dynamic_cast<kReflectionProbe *>(node))
         {
+            if (kTextureCube *cube = reflection->getBakedCubemap())
+            {
+                // Skip empty/incomplete cubemaps (e.g. a failed bake): sampling
+                // one produces black reflections while still looking "baked".
+                if (cube->getTextureID() != 0)
+                {
+                    CachedReflectionProbe cached;
+                    cached.position = reflection->getGlobalPosition();
+                    cached.cubemapTexture = cube->getTextureID();
+                    cached.influenceRadius = reflection->getInfluenceRadius();
+                    cached.affectLayerMask = reflection->getAffectLayerMask();
+                    for (kObject *parentNode = reflection->getParent();
+                         parentNode != nullptr; parentNode = parentNode->getParent())
+                    {
+                        if (kReflectionProbeGroup *group =
+                                dynamic_cast<kReflectionProbeGroup *>(parentNode))
+                        {
+                            reflectionProbeGroupWorldBox(group, cached.groupMin,
+                                                         cached.groupMax);
+                            cached.hasGroupBox = true;
+                            break;
+                        }
+                    }
+                    reflectionProbeCache.push_back(cached);
+                }
+            }
+        }
+
+        for (kObject *child : node->getChildren())
+            collectReflectionProbes(child, active);
+    }
+
+    void kOffscreenRenderer::collectLightProbes(kObject *node, bool ancestorActive)
+    {
+        if (!node) return;
+        const bool active = ancestorActive && node->getActive();
+        if (!active) return;
+        node->calculateModelMatrix();
+
+        if (kLightProbe *probe = dynamic_cast<kLightProbe *>(node))
+        {
+            if (probe->isBaked())
+            {
+                CachedLightProbe cached;
+                cached.position = probe->getGlobalPosition();
+                cached.irradiance = probe->getBakedIrradiance();
+                cached.influenceRadius = probe->getInfluenceRadius();
+                cached.affectLayerMask = probe->getAffectLayerMask();
+                lightProbeCache.push_back(cached);
+            }
+        }
+
+        for (kObject *child : node->getChildren())
+            collectLightProbes(child, active);
+    }
+
+// -----------------------------------------------------------------------
+// render — full scene
+// -----------------------------------------------------------------------
+
+bool kOffscreenRenderer::meshPassesCaptureFilter(kObject *node) const
+{
+    if (captureStaticMeshes && captureDynamicMeshes)
+        return true;
+    const bool isStatic = meshIsEffectivelyStatic(node);
+    return isStatic ? captureStaticMeshes : captureDynamicMeshes;
+}
+
+kMat4 kOffscreenRenderer::effectiveProjectionMatrix(kCamera *camera) const
+{
+    const kMat4 proj = camera->getProjectionMatrix();
+    if (!clipPlaneEnabled)
+        return proj;
+    return obliqueProjectionMatrix(proj, camera->getViewMatrix(), clipPlaneWorld);
+}
+
+void kOffscreenRenderer::renderPlanarPrepass(kWorld *world, kScene *scene, kCamera *camera)
+{
+    planarReflectionActive = false;
+    planarReflectionTexture = 0;
+    planarReflectionViewProjection = kMat4(1.0f);
+    if (!driver || !world || !scene || !camera)
+        return;
+    if (!camera->getPlanarReflection())
+        return;
+    if (!camera->getPlanarReflectStatic() && !camera->getPlanarReflectDynamic())
+        return;
+
+    kCamera *mirror = camera->updatePlanarReflectionCamera();
+    if (!mirror)
+        return;
+
+    kVec3 planePoint, planeNormal;
+    camera->getPlanarReflectionPlane(planePoint, planeNormal);
+
+    const int rtWidth = std::max(1, width / 2);
+    const int rtHeight = std::max(1, height / 2);
+    if (!planarMirrorRenderer)
+    {
+        planarMirrorRenderer = new kOffscreenRenderer(rtWidth, rtHeight, 1);
+        planarMirrorRenderer->setAssetManager(assetManager);
+    }
+    if (planarMirrorRenderer->getWidth() != rtWidth ||
+        planarMirrorRenderer->getHeight() != rtHeight)
+        planarMirrorRenderer->resize(rtWidth, rtHeight);
+
+    planarMirrorRenderer->setReflectionFilters(
+        camera->getPlanarReflectStatic(), camera->getPlanarReflectDynamic());
+    planarMirrorRenderer->setShadowsEnabled(false);
+    mirror->setAspectRatio((float)rtWidth / (float)rtHeight);
+
+    const float clipOffset = std::max(0.0f, camera->getPlanarClip());
+    const kVec4 clipPlane(planeNormal,
+                          -glm::dot(planeNormal, planePoint) - clipOffset);
+    planarMirrorRenderer->setClipPlane(true, clipPlane);
+    planarMirrorRenderer->render(world, scene, mirror);
+    planarMirrorRenderer->setClipPlane(false);
+
+    const uint32_t tex = planarMirrorRenderer->getTexture();
+    if (tex == 0)
+        return;
+    planarReflectionTexture = tex;
+    planarReflectionViewProjection =
+        mirror->getProjectionMatrix() * mirror->getViewMatrix();
+    planarReflectionPlanePoint = planePoint;
+    planarReflectionPlaneNormal = planeNormal;
+    planarReflectionClip = std::max(0.0001f, camera->getPlanarClip());
+    planarReflectionActive = true;
+}
+
+void kOffscreenRenderer::render(kWorld *world, kScene *scene, kCamera *camera)
+{
+    if (!driver || !scene || !camera || !fbo) return;
+
+    reflectionProbeCache.clear();
+    lightProbeCache.clear();
+
+    if (scene->getRootNode() != nullptr)
+    {
+        collectReflectionProbes(scene->getRootNode(), true);
+        collectLightProbes(scene->getRootNode(), true);
+    }
+
+    // Planar reflection prepass (camera previews/captures): render the mirrored
+    // view so the lit shaders below can sample it, matching the Game panel.
+    renderPlanarPrepass(world, scene, camera);
+
+    GLint savedVP[4];
+    glGetIntegerv(GL_VIEWPORT, savedVP);
+
+    // Shadow depth pass — must run before binding the colour FBO since it
+    // changes the bound framebuffer and viewport.
+    if (shadowsEnabled && scene->getShadowsEnabled())
+    {
             // Terrain sizes its own shadow map from its world size (matching the
             // main renderer); fall back to the scene's authored resolution only
             // when the scene has no terrain. The cascade array is reallocated
@@ -470,7 +750,10 @@ void main()
                 skyboxMaterial->getTexture(0)->getType() == kTextureType::TEX_TYPE_CUBE)
             {
                 driver->bindTextureCube(0, skyboxMaterial->getTexture(0)->getTextureID());
-                skyboxShader->setValue(skyboxMaterial->getTexture(0)->getTextureName(), 0u);
+                // Sampler uniforms must be set with an int; glUniform1ui is an
+                // error on a sampler and leaves the sampler at its default.
+                driver->setUniformInt(skyboxShader->getShaderProgram(),
+                                      skyboxMaterial->getTexture(0)->getTextureName(), 0);
             }
 
             skyboxMesh->calculateModelMatrix();
@@ -500,7 +783,8 @@ void main()
 
             if (mesh->getLoaded() && mesh->getVisible() &&
                 mesh->getMaterial() != nullptr &&
-                mesh->getMaterial()->getShader() != nullptr)
+                mesh->getMaterial()->getShader() != nullptr &&
+                meshPassesCaptureFilter(node))
             {
                 if (mesh->getMaterial()->getTransparent() == kTransparentType::TRANSP_TYPE_BLEND)
                 {
@@ -617,6 +901,13 @@ void main()
         if (!driver || !mesh || !fbo) return;
         if (!mesh->getMaterial() || !mesh->getMaterial()->getShader()) return;
         if (mesh->getMaterial()->getShader()->getShaderProgram() == 0) return;
+
+        // Single-mesh previews are not part of a scene; never reuse probes or
+        // planar reflection state collected by an earlier full-scene render.
+        reflectionProbeCache.clear();
+        lightProbeCache.clear();
+        planarReflectionActive = false;
+        planarReflectionTexture = 0;
 
         // Auto-frame camera (same logic as renderMesh)
         kCamera autoCamera;
@@ -765,7 +1056,7 @@ void main()
 
         shader->setValue("modelMatrix",      mesh->getModelMatrixWorld());
         shader->setValue("viewMatrix",       camera->getViewMatrix());
-        shader->setValue("projectionMatrix", camera->getProjectionMatrix());
+        shader->setValue("projectionMatrix", effectiveProjectionMatrix(camera));
         shader->setValue("normalMatrix",     mesh->getNormalMatrix());
         // World-space eye position (see the note in drawMeshBuiltin). The lit
         // shaders use distance(worldPos, viewPos) to pick a shadow cascade, so a
@@ -781,6 +1072,10 @@ void main()
         shader->setValue("material.shininess", mesh->getMaterial()->getShininess());
         shader->setValue("material.metallic",  mesh->getMaterial()->getMetallic());
         shader->setValue("material.roughness", mesh->getMaterial()->getRoughness());
+        shader->setValue("material.metallicColor",
+                         kVec3(mesh->getMaterial()->getMetallic()));
+        shader->setValue("material.roughnessColor",
+                         kVec3(mesh->getMaterial()->getRoughness()));
 
         // Bone transforms: identity by default; populated from animator when
         // the mesh is skinned (mirrors kRenderer::renderSceneGraph pattern).
@@ -811,34 +1106,327 @@ void main()
         shader->setValue("has_emissiveMap",          false);
         shader->setValue("has_metallicRoughnessMap", false);
         shader->setValue("has_aoMap",                false);
-
-        // Texture units: material textures take 0..N-1, shadow array sits at
-        // a fixed high unit so sampler2D defaults (which all bind to unit 0)
-        // never collide with the sampler2DArray binding. Skybox follows.
+        // The offscreen renderer shares shader programs with the main
+        // renderer, so light-probe, reflection-probe and dynamic-shadow
+        // uniforms can still hold values from the previous editor frame.
+        // Reset them explicitly and point the probe samplers at their own
+        // units so they never alias a 2D texture unit.
+        shader->setValue("hasLightmap",       false);
+        shader->setValue("lightProbeCount",   0);
+        shader->setValue("reflectionProbeCount", 0);
+        shader->setValue("reflectionProbe0", 12);
+        shader->setValue("reflectionProbe1", 13);
+        shader->setValue("reflectionProbe2", 14);
+        shader->setValue("reflectionProbe3", 15);
+        shader->setValue("dynamicShadowEnabled", false);
+        // Texture units: material textures take 0..N-1, the planar reflection
+        // map is reserved at unit 7, the shadow array sits at 8 so sampler2D
+        // defaults (unit 0) never collide with sampler2DArray bindings, then
+        // skybox 9, lightmap 10, dynamic shadow 11 and reflection probes 12..15
+        // (mirrors kRenderer's unit layout).
+        const int planarReservedUnit = 7;
         const int shadowUnit = 8;
         const int skyboxUnit = 9;
+        const int lightmapUnit = 10;
+        const int dynamicShadowUnit = 11;
+
+        // Real-time planar reflection prepass target for camera previews and
+        // captures (rendered by renderPlanarPrepass above). Bound here so lit
+        // materials show the same mirror reflection as the Game panel; the
+        // shader layers it over probe/skybox reflection and masks it with the
+        // material's metallic/roughness reflectivity.
+        int planarUnit = driver->getTextureUnitForSampler(
+            shader->getShaderProgram(), "planarReflectionMap");
+        if (planarUnit < 0)
+            planarUnit = planarReservedUnit;
+        const bool hasPlanar = planarReflectionActive && planarReflectionTexture != 0;
+        driver->bindTexture2D(planarUnit,
+                              hasPlanar ? planarReflectionTexture : 0);
+        shader->setValue("planarReflectionMap", planarUnit);
+        shader->setValue("planarReflectionEnabled", hasPlanar);
+        shader->setValue("planarReflectionViewProjection",
+                         planarReflectionViewProjection);
+        shader->setValue("planarReflectionPlanePoint", planarReflectionPlanePoint);
+        shader->setValue("planarReflectionPlaneNormal", planarReflectionPlaneNormal);
+        shader->setValue("planarReflectionClip", planarReflectionClip);
 
         // Skybox cubemap for IBL ambient — only when called from the full-scene
         // path. Thumbnail previews pass scene=nullptr.
         kMaterial *skyboxMaterial = scene ? scene->getSkyboxMaterial() : nullptr;
-        const bool skyboxBound =
-            skyboxMaterial && !skyboxMaterial->getTextures().empty() &&
-            skyboxMaterial->getTexture(0)->getType() == kTextureType::TEX_TYPE_CUBE;
+        uint32_t skyboxCube = 0;
+        if (skyboxMaterial && !skyboxMaterial->getTextures().empty() &&
+            skyboxMaterial->getTexture(0)->getType() == kTextureType::TEX_TYPE_CUBE)
+        {
+            skyboxCube = skyboxMaterial->getTexture(0)->getTextureID();
+        }
+        const bool skyboxBound = (skyboxCube != 0);
         // Always point skyboxMap at its own unit, even with no skybox bound. The
         // lit shaders declare samplerCube skyboxMap, sampler2DArray shadowMapArray
         // and sampler2D maps; if skyboxMap is left unassigned it defaults to unit
         // 0 alongside the sampler2D maps, and sampling one unit as two sampler
         // types is GL_INVALID_OPERATION — which silently drops the whole draw.
         shader->setValue("skyboxMap", skyboxUnit);
-        if (skyboxBound)
-            driver->bindTextureCube(skyboxUnit, skyboxMaterial->getTexture(0)->getTextureID());
+        driver->bindTextureCube(skyboxUnit, skyboxCube);
+
+        // Reflection probes: blend the nearest baked cubemaps covering this
+        // mesh, mirroring kRenderer so previews/camera captures show the same
+        // probe reflections instead of only the skybox. Meshes inside a probe
+        // group's volume use that group's probes even when outside a probe's
+        // influence radius; otherwise the skybox remains the fallback.
+        int reflectionProbeCount = 0;
+        int reflUnits[4] = {12, 13, 14, 15};
+        bool reflBound[4] = {false, false, false, false};
+        {
+            constexpr int kMaxReflectionProbes = 4;
+            struct ReflectionProbeCandidate
+            {
+                const CachedReflectionProbe *probe = nullptr;
+                float distSq = 0.0f;
+                bool insideGroup = false;
+            };
+            const kAABB meshBounds = mesh->getWorldAABB();
+            const kVec3 meshCenter = meshBounds.center();
+            const bool meshBoundsValid = meshBounds.isValid();
+            const uint32_t meshLayers = mesh->getLayerMask();
+            auto probeDistanceSqToMesh = [&](const kVec3 &probePos) -> float
+            {
+                if (!meshBoundsValid)
+                {
+                    const kVec3 d = probePos - meshCenter;
+                    return glm::dot(d, d);
+                }
+                const kVec3 closest(std::clamp(probePos.x, meshBounds.min.x, meshBounds.max.x),
+                                    std::clamp(probePos.y, meshBounds.min.y, meshBounds.max.y),
+                                    std::clamp(probePos.z, meshBounds.min.z, meshBounds.max.z));
+                const kVec3 d = probePos - closest;
+                return glm::dot(d, d);
+            };
+            std::vector<ReflectionProbeCandidate> candidates;
+            candidates.reserve(reflectionProbeCache.size());
+            for (const CachedReflectionProbe &probe : reflectionProbeCache)
+            {
+                if ((probe.affectLayerMask & meshLayers) == 0u)
+                    continue;
+                const float distSq = probeDistanceSqToMesh(probe.position);
+                const bool insideGroup =
+                    probe.hasGroupBox &&
+                    meshOverlapsBox(mesh, probe.groupMin, probe.groupMax);
+                if (!insideGroup && probe.influenceRadius > 0.0f &&
+                    distSq > probe.influenceRadius * probe.influenceRadius)
+                    continue;
+                candidates.push_back({&probe, distSq, insideGroup});
+            }
+            std::sort(candidates.begin(), candidates.end(),
+                      [](const ReflectionProbeCandidate &a,
+                         const ReflectionProbeCandidate &b)
+                      {
+                          if (a.insideGroup != b.insideGroup)
+                              return a.insideGroup;
+                          return a.distSq < b.distSq;
+                      });
+            reflectionProbeCount = (int)std::min<size_t>(
+                candidates.size(), (size_t)kMaxReflectionProbes);
+
+            std::vector<float> posX((size_t)kMaxReflectionProbes, 0.0f);
+            std::vector<float> posY((size_t)kMaxReflectionProbes, 0.0f);
+            std::vector<float> posZ((size_t)kMaxReflectionProbes, 0.0f);
+            std::vector<float> radii((size_t)kMaxReflectionProbes, 0.0f);
+            std::vector<float> boxMinX((size_t)kMaxReflectionProbes, 0.0f);
+            std::vector<float> boxMinY((size_t)kMaxReflectionProbes, 0.0f);
+            std::vector<float> boxMinZ((size_t)kMaxReflectionProbes, 0.0f);
+            std::vector<float> boxMaxX((size_t)kMaxReflectionProbes, 0.0f);
+            std::vector<float> boxMaxY((size_t)kMaxReflectionProbes, 0.0f);
+            std::vector<float> boxMaxZ((size_t)kMaxReflectionProbes, 0.0f);
+            std::vector<float> boxValid((size_t)kMaxReflectionProbes, 0.0f);
+            for (int i = 0; i < reflectionProbeCount; ++i)
+            {
+                const CachedReflectionProbe &probe = *candidates[(size_t)i].probe;
+                posX[(size_t)i] = probe.position.x;
+                posY[(size_t)i] = probe.position.y;
+                posZ[(size_t)i] = probe.position.z;
+                radii[(size_t)i] = probe.influenceRadius;
+
+                kVec3 bmin(0.0f), bmax(0.0f);
+                bool hasBox = false;
+                if (probe.hasGroupBox)
+                {
+                    bmin = probe.groupMin;
+                    bmax = probe.groupMax;
+                    hasBox = true;
+                }
+                else if (probe.influenceRadius > 0.0f)
+                {
+                    const kVec3 ext(probe.influenceRadius);
+                    bmin = probe.position - ext;
+                    bmax = probe.position + ext;
+                    hasBox = true;
+                }
+                if (hasBox)
+                {
+                    bmin = glm::min(bmin, probe.position - kVec3(0.001f));
+                    bmax = glm::max(bmax, probe.position + kVec3(0.001f));
+                }
+                boxMinX[(size_t)i] = bmin.x;
+                boxMinY[(size_t)i] = bmin.y;
+                boxMinZ[(size_t)i] = bmin.z;
+                boxMaxX[(size_t)i] = bmax.x;
+                boxMaxY[(size_t)i] = bmax.y;
+                boxMaxZ[(size_t)i] = bmax.z;
+                boxValid[(size_t)i] = hasBox ? 1.0f : 0.0f;
+            }
+            shader->setValue("reflectionProbeCount", reflectionProbeCount);
+            shader->setValue("reflectionProbePosX", posX);
+            shader->setValue("reflectionProbePosY", posY);
+            shader->setValue("reflectionProbePosZ", posZ);
+            shader->setValue("reflectionProbeRadius", radii);
+            shader->setValue("reflectionProbeBoxMinX", boxMinX);
+            shader->setValue("reflectionProbeBoxMinY", boxMinY);
+            shader->setValue("reflectionProbeBoxMinZ", boxMinZ);
+            shader->setValue("reflectionProbeBoxMaxX", boxMaxX);
+            shader->setValue("reflectionProbeBoxMaxY", boxMaxY);
+            shader->setValue("reflectionProbeBoxMaxZ", boxMaxZ);
+            shader->setValue("reflectionProbeBoxValid", boxValid);
+
+            if (reflectionProbeCount > 0)
+            {
+                // Evaluate the environment reflection even when the scene's
+                // sky ambient toggle is off (probes carry their own capture).
+                shader->setValue("skyboxAmbientEnabled", true);
+                float strength = scene ? scene->getSkyboxAmbientStrength() : 1.0f;
+                if (strength <= 0.001f)
+                    strength = 1.0f;
+                shader->setValue("skyboxAmbientStrength", strength);
+            }
+
+            const char *samplerNames[kMaxReflectionProbes] = {
+                "reflectionProbe0", "reflectionProbe1",
+                "reflectionProbe2", "reflectionProbe3"
+            };
+            for (int i = 0; i < kMaxReflectionProbes; ++i)
+            {
+                int unit = driver->getTextureUnitForSampler(
+                    shader->getShaderProgram(), samplerNames[i]);
+                if (unit < 0)
+                    unit = 12 + i;
+                reflUnits[i] = unit;
+                const uint32_t tex =
+                    (i < reflectionProbeCount)
+                        ? candidates[(size_t)i].probe->cubemapTexture
+                        : skyboxCube;
+                driver->bindTextureCube(unit, tex);
+                reflBound[i] = (tex != 0);
+                shader->setValue(samplerNames[i], unit);
+            }
+        }
+
+        // Baked lightmap for static meshes. Mirrors kRenderer::renderSceneGraph
+        // so previews/camera captures match the viewport instead of reading a
+        // stale hasLightmap flag from the main renderer (which left the sampler
+        // unbound here and produced completely black static meshes).
+        shader->setValue("lightmap", lightmapUnit);
+        bool useLightmap = false;
+        if (mesh->hasLightmap() && mesh->getLightmapTexture() != nullptr)
+        {
+            bool effectivelyStatic = false;
+            for (kObject *node = mesh; node != nullptr; node = node->getParent())
+            {
+                if (node->getStatic())
+                {
+                    effectivelyStatic = true;
+                    break;
+                }
+            }
+            useLightmap = effectivelyStatic;
+        }
+        if (useLightmap)
+        {
+            driver->bindTexture2D(lightmapUnit,
+                                  mesh->getLightmapTexture()->getTextureID());
+            shader->setValue("hasLightmap", true);
+            shader->setValue("lightmapScale", mesh->getLightmapScale());
+            shader->setValue("lightmapUVScale", mesh->getLightmapUVScale());
+            shader->setValue("lightmapUVOffset", mesh->getLightmapUVOffset());
+            shader->setValue("lightmapUsePrimaryUV", mesh->getLightmapUsePrimaryUV());
+        }
+
+        // Baked light probes: bind the nearest probes (sorted by distance to
+        // the mesh bounds) with the same spatial blending kRenderer uses, so a
+        // camera preview gets the same indirect ambient as the Game panel.
+        if (!useLightmap && scene != nullptr && !lightProbeCache.empty())
+        {
+            constexpr int kMaxLightProbeUniforms = 32;
+            std::vector<float> probePosX((size_t)kMaxLightProbeUniforms, 0.0f);
+            std::vector<float> probePosY((size_t)kMaxLightProbeUniforms, 0.0f);
+            std::vector<float> probePosZ((size_t)kMaxLightProbeUniforms, 0.0f);
+            std::vector<float> probeColorR((size_t)kMaxLightProbeUniforms, 0.0f);
+            std::vector<float> probeColorG((size_t)kMaxLightProbeUniforms, 0.0f);
+            std::vector<float> probeColorB((size_t)kMaxLightProbeUniforms, 0.0f);
+            std::vector<float> probeRadius((size_t)kMaxLightProbeUniforms, 0.0f);
+
+            const kAABB meshBounds = mesh->getWorldAABB();
+            const kVec3 meshCenter = meshBounds.center();
+            const bool meshBoundsValid = meshBounds.isValid();
+            const uint32_t meshLayers = mesh->getLayerMask();
+            auto probeDistanceSqToMesh = [&](const kVec3 &probePos) -> float
+            {
+                if (!meshBoundsValid)
+                {
+                    const kVec3 d = probePos - meshCenter;
+                    return glm::dot(d, d);
+                }
+                const kVec3 closest(std::clamp(probePos.x, meshBounds.min.x, meshBounds.max.x),
+                                    std::clamp(probePos.y, meshBounds.min.y, meshBounds.max.y),
+                                    std::clamp(probePos.z, meshBounds.min.z, meshBounds.max.z));
+                const kVec3 d = probePos - closest;
+                return glm::dot(d, d);
+            };
+            struct LightProbeCandidate
+            {
+                const CachedLightProbe *probe = nullptr;
+                float distSq = 0.0f;
+            };
+            std::vector<LightProbeCandidate> candidates;
+            candidates.reserve(lightProbeCache.size());
+            for (const CachedLightProbe &probe : lightProbeCache)
+            {
+                if ((probe.affectLayerMask & meshLayers) == 0u)
+                    continue;
+                candidates.push_back({&probe, probeDistanceSqToMesh(probe.position)});
+            }
+            std::sort(candidates.begin(), candidates.end(),
+                      [](const LightProbeCandidate &a, const LightProbeCandidate &b)
+                      {
+                          return a.distSq < b.distSq;
+                      });
+            const int lightProbeCount = (int)std::min<size_t>(
+                candidates.size(), (size_t)kMaxLightProbeUniforms);
+            for (int i = 0; i < lightProbeCount; ++i)
+            {
+                const CachedLightProbe &probe = *candidates[(size_t)i].probe;
+                probePosX[(size_t)i] = probe.position.x;
+                probePosY[(size_t)i] = probe.position.y;
+                probePosZ[(size_t)i] = probe.position.z;
+                probeColorR[(size_t)i] = probe.irradiance.r;
+                probeColorG[(size_t)i] = probe.irradiance.g;
+                probeColorB[(size_t)i] = probe.irradiance.b;
+                probeRadius[(size_t)i] = probe.influenceRadius;
+            }
+            shader->setValue("lightProbeCount", lightProbeCount);
+            shader->setValue("lightProbePosX", probePosX);
+            shader->setValue("lightProbePosY", probePosY);
+            shader->setValue("lightProbePosZ", probePosZ);
+            shader->setValue("lightProbeColorR", probeColorR);
+            shader->setValue("lightProbeColorG", probeColorG);
+            shader->setValue("lightProbeColorB", probeColorB);
+            shader->setValue("lightProbeRadius", probeRadius);
+        }
 
         // Shadow-map uniforms — always set so the offscreen pass never inherits
         // stale values left by an earlier main-renderer draw on the same shader
         // (would otherwise read the editor camera's lightSpaceMatrices and
         // render everything as fully shadowed). When scene is null (thumbnail
         // path), shadows are simply disabled.
-        const bool shadowsOn = scene && scene->getShadowsEnabled() && shadowTexArray != 0;
+        const bool shadowsOn = shadowsEnabled && scene && scene->getShadowsEnabled() && shadowTexArray != 0;
         shader->setValue("enableShadow",     shadowsOn);
         shader->setValue("receiveShadow",    mesh->getReceiveShadow());
         // cascadeCount<=0 is the lit shaders' signal that shadow uniforms aren't
@@ -865,7 +1453,13 @@ void main()
         {
             driver->bindTexture2DArray(shadowUnit, shadowTexArray);
             shader->setValue("shadowMapArray", shadowUnit);
+            // Distinct sampler2DArray unit for the dynamic-only shadow map; the
+            // lightmapped thin branches reference it, so it must point at a
+            // valid depth array even though dynamicShadowEnabled stays false.
+            driver->bindTexture2DArray(dynamicShadowUnit, shadowTexArray);
+            shader->setValue("dynamicShadowMapArray", dynamicShadowUnit);
         }
+        shader->setValue("dynamicShadowResolution", (float)shadowResolution);
 
         bindMaterialTextures(mesh, shader);
 
@@ -886,7 +1480,7 @@ void main()
                 case kMaterialParamType::VEC3:  shader->setValue(pn, kVec3(p.value.x, p.value.y, p.value.z)); break;
                 case kMaterialParamType::VEC4:  shader->setValue(pn, p.value); break;
                 case kMaterialParamType::SAMPLER2D:
-                    if (p.texture && paramTexUnit < shadowUnit)
+                    if (p.texture && paramTexUnit < planarReservedUnit)
                     {
                         // Backends with fixed sampler registers (D3D11) report the unit
                         // the sampler was compiled into; GL returns -1 and keeps picking
@@ -907,7 +1501,7 @@ void main()
                     }
                     break;
                 case kMaterialParamType::SAMPLERCUBE:
-                    if (p.texture && paramTexUnit < shadowUnit)
+                    if (p.texture && paramTexUnit < planarReservedUnit)
                     {
                         int unit = driver->getTextureUnitForSampler(
                             shader->getShaderProgram(), pn);
@@ -933,9 +1527,15 @@ void main()
             driver->unbindTextureCube(k);
         }
 
+        for (int i = 3; i >= 0; --i)
+            if (reflBound[i])
+                driver->unbindTextureCube(reflUnits[i]);
         driver->unbindTexture2DArray(shadowUnit);
+        driver->unbindTexture2DArray(dynamicShadowUnit);
         if (skyboxBound)
             driver->unbindTextureCube(skyboxUnit);
+        driver->unbindTexture2D(lightmapUnit);
+        driver->unbindTexture2D(planarUnit);
     }
 
     void kOffscreenRenderer::setupLightsFromScene(kShader *shader, kScene *scene,
@@ -1044,24 +1644,38 @@ void main()
     // saveToFile
     // -----------------------------------------------------------------------
 
-    bool kOffscreenRenderer::saveToFile(const kString &filePath) const
+    bool kOffscreenRenderer::saveToFile(const kString &filePath, bool includeAlpha,
+                                        bool encodeSRGB, bool flipVertical) const
     {
         if (!fbo || !colorTex || filePath.empty()) return false;
 
         int rw = width  * ssaaScale;
         int rh = height * ssaaScale;
 
-        std::vector<uint8_t> pixels(rw * rh * 4);
+        std::vector<uint8_t> pixels((size_t)rw * (size_t)rh * 4);
 
         driver->bindFramebuffer(fbo);
         glReadPixels(0, 0, rw, rh, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
         driver->unbindFramebuffer();
 
+        auto encodeChannel = [](uint8_t v) -> uint8_t
+        {
+            const float c = (float)v / 255.0f;
+            const float s = (c <= 0.0031308f)
+                                ? (c * 12.92f)
+                                : (1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f);
+            return (uint8_t)std::lround(std::clamp(s, 0.0f, 1.0f) * 255.0f);
+        };
+
         // Box-filter downsample from rw×rh → width×height, and flip vertically (GL bottom-left → top-left)
-        std::vector<uint8_t> out(width * height * 4);
+        const int channels = includeAlpha ? 4 : 3;
+        std::vector<uint8_t> out((size_t)width * (size_t)height * (size_t)channels);
         for (int oy = 0; oy < height; ++oy)
         {
-            int srcY = (height - 1 - oy) * ssaaScale; // flip while sampling
+            // GL framebuffer rows are bottom-up. When flipVertical is false the
+            // rows are written bottom-up so the PNG maps directly onto a GL
+            // cubemap face uploaded without stb_image's vertical flip.
+            int srcY = (flipVertical ? (height - 1 - oy) : oy) * ssaaScale;
             for (int ox = 0; ox < width; ++ox)
             {
                 int srcX = ox * ssaaScale;
@@ -1076,11 +1690,21 @@ void main()
                         a += pixels[idx + 3];
                     }
                 int s = ssaaScale * ssaaScale;
-                int idx = (oy * width + ox) * 4;
-                out[idx + 0] = static_cast<uint8_t>(r / s);
-                out[idx + 1] = static_cast<uint8_t>(g / s);
-                out[idx + 2] = static_cast<uint8_t>(b / s);
-                out[idx + 3] = static_cast<uint8_t>(a / s);
+                int idx = (oy * width + ox) * channels;
+                uint8_t R = static_cast<uint8_t>(r / s);
+                uint8_t G = static_cast<uint8_t>(g / s);
+                uint8_t B = static_cast<uint8_t>(b / s);
+                if (encodeSRGB)
+                {
+                    R = encodeChannel(R);
+                    G = encodeChannel(G);
+                    B = encodeChannel(B);
+                }
+                out[idx + 0] = R;
+                out[idx + 1] = G;
+                out[idx + 2] = B;
+                if (includeAlpha)
+                    out[idx + 3] = static_cast<uint8_t>(a / s);
             }
         }
 
@@ -1088,20 +1712,97 @@ void main()
         kString ext = filePath;
         std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
 
-        int rowBytes = width * 4;
+        int rowBytes = width * channels;
         if (ext.size() >= 4 && ext.substr(ext.size() - 4) == ".png")
-            return stbi_write_png(filePath.c_str(), width, height, 4,
+            return stbi_write_png(filePath.c_str(), width, height, channels,
                                   out.data(), rowBytes) != 0;
         if (ext.size() >= 4 && ext.substr(ext.size() - 4) == ".jpg")
-            return stbi_write_jpg(filePath.c_str(), width, height, 4,
+            return stbi_write_jpg(filePath.c_str(), width, height, channels,
                                   out.data(), 90) != 0;
         if (ext.size() >= 4 && ext.substr(ext.size() - 4) == ".bmp")
-            return stbi_write_bmp(filePath.c_str(), width, height, 4,
+            return stbi_write_bmp(filePath.c_str(), width, height, channels,
                                   out.data()) != 0;
         if (ext.size() >= 4 && ext.substr(ext.size() - 4) == ".tga")
-            return stbi_write_tga(filePath.c_str(), width, height, 4,
+            return stbi_write_tga(filePath.c_str(), width, height, channels,
                                   out.data()) != 0;
 
         return false;
+    }
+
+    bool renderCubemapFaces(kWorld *world, kScene *scene,
+                            const kVec3 &position, int resolution,
+                            const kString &baseRelativePath,
+                            const std::filesystem::path &projectPath,
+                            kAssetManager *assetManager,
+                            std::vector<std::string> *warnings,
+                            bool staticMeshesOnly)
+    {
+        if (scene == nullptr)
+            return false;
+        if (kDriver::getCurrent() == nullptr)
+        {
+            if (warnings != nullptr)
+                warnings->push_back("Reflection probe capture needs an active graphics context.");
+            return false;
+        }
+
+        const int size = std::clamp(resolution, 32, 4096);
+        kOffscreenRenderer offscreen(size, size, 1);
+        offscreen.setAssetManager(assetManager);
+        offscreen.setStaticMeshesOnly(staticMeshesOnly);
+        offscreen.setBackgroundColor(kVec4(0.0f, 0.0f, 0.0f, 1.0f));
+
+        const std::filesystem::path baseAbs = projectPath / baseRelativePath;
+        std::error_code ec;
+        std::filesystem::create_directories(baseAbs.parent_path(), ec);
+
+        // Six 90-degree camera directions matching the standard GL cubemap
+        // face layout. +X/-X/+Z/-Z use up=-Y, the usual capture convention for
+        // GL cubemap faces.
+        struct FaceView { kVec3 forward; kVec3 up; };
+        static const FaceView kFaceViews[6] = {
+            { kVec3( 1.0f,  0.0f,  0.0f), kVec3( 0.0f, -1.0f,  0.0f) }, // +X
+            { kVec3(-1.0f,  0.0f,  0.0f), kVec3( 0.0f, -1.0f,  0.0f) }, // -X
+            { kVec3( 0.0f,  1.0f,  0.0f), kVec3( 0.0f,  0.0f,  1.0f) }, // +Y
+            { kVec3( 0.0f, -1.0f,  0.0f), kVec3( 0.0f,  0.0f, -1.0f) }, // -Y
+            { kVec3( 0.0f,  0.0f,  1.0f), kVec3( 0.0f, -1.0f,  0.0f) }, // +Z
+            { kVec3( 0.0f,  0.0f, -1.0f), kVec3( 0.0f, -1.0f,  0.0f) }, // -Z
+        };
+        static const char *kFaceSuffixes[6] = {
+            "_px", "_nx", "_py", "_ny", "_pz", "_nz"
+        };
+
+        bool allOk = true;
+        for (int face = 0; face < 6; ++face)
+        {
+            const kVec3 forward = glm::normalize(kFaceViews[face].forward);
+            const kVec3 up      = glm::normalize(kFaceViews[face].up);
+            const kVec3 right   = glm::normalize(glm::cross(forward, up));
+            const kVec3 camUp   = glm::normalize(glm::cross(right, forward));
+
+            kCamera faceCam;
+            faceCam.setCameraType(kCameraType::CAMERA_TYPE_FREE);
+            faceCam.setPosition(position);
+            faceCam.setRotation(glm::normalize(glm::quat_cast(
+                glm::mat3(right, camUp, -forward))));
+            faceCam.setFOV(90.0f);
+            faceCam.setAspectRatio(1.0f);
+            faceCam.setNearClip(0.05f);
+            faceCam.setFarClip(10000.0f);
+            faceCam.calculateModelMatrix();
+
+            offscreen.render(world, scene, &faceCam);
+
+            const std::string file = baseRelativePath + kFaceSuffixes[face] + ".png";
+            const std::filesystem::path absFile = projectPath / file;
+            if (!offscreen.saveToFile(absFile.string(), false, true, false))
+            {
+                allOk = false;
+                if (warnings != nullptr)
+                    warnings->push_back("Failed to write reflection probe face '" +
+                                        absFile.string() + "'.");
+            }
+        }
+        return allOk;
     }
 }

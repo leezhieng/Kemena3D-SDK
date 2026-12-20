@@ -40,6 +40,11 @@ namespace kemena
         kCamera(kObject *parentNode = nullptr, kCameraType type = kCameraType::CAMERA_TYPE_FREE);
 
         /**
+         * @brief Destroys the camera, including its hidden planar-reflection mirror camera.
+         */
+        ~kCamera();
+
+        /**
          * @brief Sets the camera mode.
          * @param newType New camera mode.
          */
@@ -197,6 +202,75 @@ namespace kemena
         /** @brief Sets the UUID of the scene this camera renders (empty = auto/default). */
         void setSceneUuid(const kString &uuid) { sceneUuid = uuid; }
 
+        // ------------------------------------------------------------------
+        // Planar reflection
+        // ------------------------------------------------------------------
+
+        /** @brief True when this camera renders a real-time planar reflection. */
+        bool getPlanarReflection() const { return planarReflection; }
+        /** @brief Enables/disables real-time planar reflection for this camera. */
+        void setPlanarReflection(bool enable) { planarReflection = enable; }
+
+        /** @brief True when static objects are included in the planar reflection. */
+        bool getPlanarReflectStatic() const { return planarReflectStatic; }
+        /** @brief Sets whether static objects are captured in the planar reflection. */
+        void setPlanarReflectStatic(bool enable) { planarReflectStatic = enable; }
+
+        /** @brief True when dynamic objects are included in the planar reflection. */
+        bool getPlanarReflectDynamic() const { return planarReflectDynamic; }
+        /** @brief Sets whether dynamic objects are captured in the planar reflection. */
+        void setPlanarReflectDynamic(bool enable) { planarReflectDynamic = enable; }
+
+        /**
+         * @brief Normal direction of the reflective plane (authored in world space).
+         *
+         * The plane is offset from the camera along this direction by
+         * planarReflectorDistance, so a floor below a camera at height 2 uses
+         * direction (0,1,0) and distance 2.
+         */
+        kVec3 getPlanarReflectorDirection() const { return planarReflectorDirection; }
+        /** @brief Sets the reflective plane normal direction (world space). */
+        void setPlanarReflectorDirection(kVec3 dir) { planarReflectorDirection = dir; }
+
+        /** @brief Signed distance from the camera to the reflective plane along its normal. */
+        float getPlanarReflectorDistance() const { return planarReflectorDistance; }
+        /** @brief Sets the signed distance from the camera to the reflective plane. */
+        void setPlanarReflectorDistance(float distance) { planarReflectorDistance = distance; }
+
+        /** @brief How far from the plane (world units) fragments still receive the planar reflection. */
+        float getPlanarClip() const { return planarClip; }
+        /** @brief Sets the planar reflection surface clip distance. */
+        void setPlanarClip(float clip) { planarClip = clip; }
+
+        /**
+         * @brief Resolves the world-space reflective plane for this camera.
+         *
+         * The returned normal always points toward the camera (the side the
+         * reflected scene lies on), so callers can use it directly for mirroring
+         * and oblique near-plane clipping.
+         *
+         * @param outPoint  World-space point on the plane.
+         * @param outNormal Unit world-space plane normal pointing toward the camera.
+         */
+        void getPlanarReflectionPlane(kVec3 &outPoint, kVec3 &outNormal);
+
+        /**
+         * @brief Hidden mirror camera used to render the planar reflection.
+         *
+         * Lazily allocated the first time it is requested. It is owned by this
+         * camera and is never parented into the scene graph or serialized.
+         */
+        kCamera *getPlanarReflectionCamera();
+
+        /**
+         * @brief Updates the hidden mirror camera to the reflected pose of this camera.
+         *
+         * Mirrors the camera position, forward and up vectors across the
+         * reflective plane and copies FOV/clip/aspect state. Returns nullptr when
+         * planar reflection is not enabled or this instance is itself a mirror.
+         */
+        kCamera *updatePlanarReflectionCamera();
+
         /**
          * @brief Per-camera screen-space post effect settings.
          *
@@ -211,6 +285,7 @@ namespace kemena
             float ssaoRadius = 0.6f;
             float ssaoIntensity = 1.2f;
             bool ssr = false;
+            bool ssrPlanarReflection = false;
             float ssrMaxDistance = 25.0f;
             int ssrSteps = 32;
             bool ssgi = false;
@@ -339,7 +414,7 @@ namespace kemena
 
             bool anyEnabled() const
             {
-                return ssao || ssr || ssgi || hdr || toneMap ||
+                return ssao || ssr || ssrPlanarReflection || ssgi || hdr || toneMap ||
                        contactShadows || bloom || lensFlare || lensDirt || waterDrops ||
                        depthOfField || motionBlur || fogScattering ||
                        refraction || subsurface || vignette || fisheye ||
@@ -364,6 +439,19 @@ namespace kemena
         kString sceneUuid = "";                      ///< Scene UUID this camera renders (empty = default).
         kScreenEffects screenEffects;                ///< Game-view post effect settings.
         kVec2 projectionJitter = kVec2(0.0f);        ///< Temporary TAA sub-pixel projection jitter (NDC).
+
+        // Planar reflection settings.
+        bool  planarReflection = false;              ///< Renders a real-time planar reflection.
+        bool  planarReflectStatic = true;            ///< Include static meshes in the reflection.
+        bool  planarReflectDynamic = true;           ///< Include dynamic meshes in the reflection.
+        kVec3 planarReflectorDirection = kVec3(0.0f, 1.0f, 0.0f); ///< Reflector plane normal (faces the camera).
+        float planarReflectorDistance = 1.0f;        ///< Distance from camera to plane along normal.
+        float planarClip = 0.05f;                    ///< Surface proximity threshold for planar sampling.
+
+        // Hidden mirror camera used to capture the reflection. Owned by this
+        // camera; never parented into the scene graph or serialized.
+        kCamera *planarReflectionCamera = nullptr;
+        bool    planarMirrorInternal = false;        ///< True for the hidden mirror camera itself.
     };
 }
 

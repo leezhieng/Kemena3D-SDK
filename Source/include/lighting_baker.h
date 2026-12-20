@@ -65,8 +65,7 @@ struct LightingBakeSettings
     float lightProbeSpacing = 2.0f;       ///< Auto-placement spacing for light probes.
     int lightProbeSamples = 16;           ///< Rays per light probe.
     float reflectionProbeSpacing = 4.0f;  ///< Auto-placement spacing for reflection probes.
-    int reflectionProbeSamples = 4;       ///< Samples per cubemap texel.
-    int reflectionProbeResolution = 32;   ///< Cubemap face resolution.
+    int reflectionProbeResolution = 32;   ///< Cubemap face resolution (32-4096 px).
 };
 
 struct BakedLightmapInfo
@@ -176,12 +175,15 @@ KEMENA3D_API std::unique_ptr<LightingBakeJob> prepareLightingBakeJob(kScene *sce
                                                         const LightingEmissiveResolverFn &emissiveResolver = {});
 
 /**
- * @brief Runs the bake on the snapshot and writes lightmap / probe PNGs.
+ * @brief Runs the bake on the snapshot and writes lightmap / light probe PNGs.
  *
  * Does not touch live scene objects (apart from writing files under
  * <project>/Library/Lighting). Safe to run on a worker thread; uses
  * @p progress to publish progress and @p cancel to allow early termination.
  * When cancelled, the returned result has @c success == false.
+ *
+ * Reflection-probe cube maps are NOT ray traced here: they are captured by
+ * rendering the live scene through six cameras (see renderCubemapFaces()).
  */
 KEMENA3D_API LightingBakeResult runLightingBakeJob(LightingBakeJob &job,
                                       const LightingBakeProgressFn &progress = nullptr,
@@ -196,12 +198,13 @@ KEMENA3D_API LightingBakeResult runLightingBakeJob(LightingBakeJob &job,
 KEMENA3D_API void applyLightingBakeResult(LightingBakeJob &job, LightingBakeResult &result);
 
 /**
- * @brief Bake lightmaps, light probes, and reflection probes for a scene.
+ * @brief Bake lightmaps and light probes for a scene.
  *
  * Convenience synchronous wrapper: prepare + run + apply on the calling
- * thread. Lightmap PNGs and reflection-probe cube faces are written under
- * <project>/Library/Lighting; the caller applies the returned references to
- * the objects and writes the cache manifest.
+ * thread. Lightmap PNGs are written under <project>/Library/Lighting; the
+ * caller applies the returned references to the objects and writes the cache
+ * manifest. Reflection-probe cube maps are rendered separately through six
+ * cameras with renderCubemapFaces() (they do not use ray tracing).
  */
 KEMENA3D_API LightingBakeResult bakeStaticLighting(kScene *scene,
                                       const std::filesystem::path &projectPath,

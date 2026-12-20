@@ -1,5 +1,7 @@
 #include "kcamera.h"
 
+#include <glm/gtc/quaternion.hpp>
+
 namespace kemena
 {
     namespace
@@ -25,6 +27,112 @@ namespace kemena
         setType(kNodeType::NODE_TYPE_CAMERA);
 
         setCameraType(type);
+    }
+
+    kCamera::~kCamera()
+    {
+        delete planarReflectionCamera;
+        planarReflectionCamera = nullptr;
+    }
+
+    void kCamera::getPlanarReflectionPlane(kVec3 &outPoint, kVec3 &outNormal)
+    {
+        refreshWorldTransforms(this);
+        const kVec3 camPos = getGlobalPosition();
+
+        // planarReflectorDirection is the reflective plane's normal (world
+        // space), oriented from the plane toward the camera. The plane sits
+        // `planarReflectorDistance` units from the camera on the opposite side
+        // of that normal: planePoint = camPos - normal * distance.
+        //
+        // Examples:
+        //   floor below the camera: normal = (0,1,0), distance = camera height
+        //   wall in front (-Z view): normal = (0,0,1), distance = wall distance
+        kVec3 n = planarReflectorDirection;
+        const float len = glm::length(n);
+        if (len < 1e-6f)
+            n = kVec3(0.0f, 1.0f, 0.0f);
+        else
+            n /= len;
+
+        outPoint = camPos - n * planarReflectorDistance;
+        // Orient the normal toward the camera (handles negative distances too).
+        if (glm::dot(n, camPos - outPoint) < 0.0f)
+            n = -n;
+        outNormal = n;
+    }
+
+    kCamera *kCamera::getPlanarReflectionCamera()
+    {
+        if (planarMirrorInternal)
+            return nullptr;
+        if (planarReflectionCamera == nullptr)
+        {
+            planarReflectionCamera = new kCamera(nullptr, kCameraType::CAMERA_TYPE_FREE);
+            planarReflectionCamera->planarMirrorInternal = true;
+            planarReflectionCamera->setPlanarReflection(false);
+        }
+        return planarReflectionCamera;
+    }
+
+    kCamera *kCamera::updatePlanarReflectionCamera()
+    {
+        if (planarMirrorInternal || !planarReflection)
+            return nullptr;
+
+        refreshWorldTransforms(this);
+
+        const kVec3 camPos = getGlobalPosition();
+        const kQuat worldRot = getGlobalRotation();
+
+        kVec3 planePoint, planeNormal;
+        getPlanarReflectionPlane(planePoint, planeNormal);
+
+        kVec3 forward;
+        if (cameraType == kCameraType::CAMERA_TYPE_LOCKED)
+            forward = lookAt - camPos;
+        else
+            forward = worldRot * kVec3(0.0f, 0.0f, -1.0f);
+        if (glm::length(forward) < 1e-6f)
+            forward = kVec3(0.0f, 0.0f, -1.0f);
+        forward = glm::normalize(forward);
+
+        kVec3 up = worldRot * kVec3(0.0f, 1.0f, 0.0f);
+
+        const float d = glm::dot(camPos - planePoint, planeNormal);
+        const kVec3 mirrorPos = camPos - 2.0f * d * planeNormal;
+        kVec3 mirrorForward = forward - 2.0f * glm::dot(forward, planeNormal) * planeNormal;
+        kVec3 mirrorUp = up - 2.0f * glm::dot(up, planeNormal) * planeNormal;
+
+        if (glm::length(mirrorForward) < 1e-6f)
+            mirrorForward = forward;
+        mirrorForward = glm::normalize(mirrorForward);
+        if (glm::length(mirrorUp) < 1e-6f)
+            mirrorUp = kVec3(0.0f, 1.0f, 0.0f);
+
+        kVec3 right = glm::cross(mirrorForward, mirrorUp);
+        if (glm::length(right) < 1e-6f)
+            right = glm::cross(mirrorForward, kVec3(1.0f, 0.0f, 0.0f));
+        right = glm::normalize(right);
+        mirrorUp = glm::normalize(glm::cross(right, mirrorForward));
+
+        // Camera basis: +X right, +Y up, -Z forward (so +Z column is -forward).
+        const kMat3 basis(right, mirrorUp, -mirrorForward);
+        const kQuat q = glm::normalize(glm::quat_cast(basis));
+
+        kCamera *mirror = getPlanarReflectionCamera();
+        if (mirror == nullptr)
+            return nullptr;
+
+        mirror->setCameraType(kCameraType::CAMERA_TYPE_FREE);
+        mirror->setPosition(mirrorPos);
+        mirror->setRotation(q);
+        mirror->setFOV(fov);
+        mirror->setNearClip(nearClip);
+        mirror->setFarClip(farClip);
+        mirror->setAspectRatio(aspectRatio);
+        mirror->setProjectionJitter(kVec2(0.0f));
+        return mirror;
     }
 
     void kCamera::setCameraType(kCameraType newType)
@@ -258,6 +366,15 @@ namespace kemena
         data["far_clip"]     = getFarClip();
         data["aspect_ratio"] = getAspectRatio();
         data["scene_uuid"]   = sceneUuid;
+        data["planar_reflection"] = planarReflection;
+        data["planar_reflect_static"] = planarReflectStatic;
+        data["planar_reflect_dynamic"] = planarReflectDynamic;
+        data["planar_reflector_direction"] = {
+            {"x", planarReflectorDirection.x},
+            {"y", planarReflectorDirection.y},
+            {"z", planarReflectorDirection.z}};
+        data["planar_reflector_distance"] = planarReflectorDistance;
+        data["planar_clip"] = planarClip;
         data["screen_effects"] = {
             {"hdr", screenEffects.hdr},
             {"exposure", screenEffects.exposure},
@@ -265,6 +382,7 @@ namespace kemena
             {"ssao_radius", screenEffects.ssaoRadius},
             {"ssao_intensity", screenEffects.ssaoIntensity},
             {"ssr", screenEffects.ssr},
+            {"ssr_planar_reflection", screenEffects.ssrPlanarReflection},
             {"ssr_max_distance", screenEffects.ssrMaxDistance},
             {"ssr_steps", screenEffects.ssrSteps},
             {"ssgi", screenEffects.ssgi},

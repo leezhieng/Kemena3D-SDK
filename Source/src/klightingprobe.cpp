@@ -91,6 +91,7 @@ namespace kemena
         data["type"] = "reflection_probe_group";
         data["probe_size"] = probeSize;
         data["probes_visible"] = probesVisible;
+        data["static_mesh_only"] = staticMeshOnly;
         return data;
     }
 

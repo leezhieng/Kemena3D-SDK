@@ -93,7 +93,7 @@ namespace lightingcl
      * @brief GPU/CPU OpenCL baker & denoiser session.
      *
      * Create one per bake run with initialize(scene, deviceType), then call
-     * bakeLightmap/denoise/bakeLightProbes/bakeReflectionProbe. The OpenCL
+     * bakeLightmap/denoise/bakeLightProbes. The OpenCL
      * device type is 0 = CPU, 1 = GPU (matches LightingBakeDevice).
      */
     class KEMENA3D_API OpenClBaker
@@ -152,11 +152,6 @@ namespace lightingcl
                              int samples, int hits, bool includeSkyInProbes,
                              std::vector<glm::vec3> &irradianceOut,
                              const std::atomic<bool> *cancel);
-
-        bool bakeReflectionProbe(const glm::vec3 &position, int resolution,
-                                 int samples, int bounces,
-                                 std::vector<glm::vec4> &facesOut,
-                                 const std::atomic<bool> *cancel);
 
     private:
         struct SceneBuffers;
