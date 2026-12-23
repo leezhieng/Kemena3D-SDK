@@ -122,7 +122,17 @@ namespace kemena
          * @param keepData      Retain CPU-side pixel data after upload.
          * @return Heap-allocated kTexture2D; caller takes ownership.
          */
-        kTexture2D *loadTexture2D(const kString fileName, const kString textureName, const kTextureFormat format = kTextureFormat::TEX_FORMAT_SRGBA, const bool flipVertical = false, const bool keepData = false);
+    kTexture2D *loadTexture2D(const kString fileName, const kString textureName, const kTextureFormat format = kTextureFormat::TEX_FORMAT_SRGBA, const bool flipVertical = false, const bool keepData = false);
+
+    /**
+     * @brief Loads a NIfTI volume (.nii or .nii.gz) into a 3D texture.
+     *
+     * MRI scans are usually distributed as NIfTI or DICOM. This loader reads
+     * the common single-file NIfTI-1 format (8/16/32-bit integer and 32-bit
+     * float voxels, uncompressed or gzip-compressed) and converts the volume
+     * to an RGBA8 3D texture with an automatic min/max window.
+     */
+    kTexture3D *loadTexture3D(const kString fileName, const kString textureName);
 
         /**
          * @brief Loads a 2D texture from a DDS file (DXT5 or uncompressed RGBA8).

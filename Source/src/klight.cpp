@@ -89,6 +89,16 @@ namespace kemena
         cutOff = newValue;
     }
 
+    float kLight::getDistance()
+    {
+        return distance;
+    }
+
+    void kLight::setDistance(float newValue)
+    {
+        distance = newValue;
+    }
+
     float kLight::getOuterCutOff()
     {
         return outerCutOff;
@@ -107,6 +117,86 @@ namespace kemena
     void kLight::setLightType(kLightType newType)
     {
         lightType = newType;
+    }
+
+    kTexture2D *kLight::getLightTexture()
+    {
+        return lightTexture;
+    }
+
+    void kLight::setLightTexture(kTexture2D *newTexture)
+    {
+        lightTexture = newTexture;
+    }
+
+    kString kLight::getLightTextureUuid()
+    {
+        return lightTextureUuid;
+    }
+
+    void kLight::setLightTextureUuid(const kString &newUuid)
+    {
+        lightTextureUuid = newUuid;
+    }
+
+    float kLight::getLightTextureScale()
+    {
+        return lightTextureScale;
+    }
+
+    void kLight::setLightTextureScale(float newValue)
+    {
+        lightTextureScale = newValue;
+    }
+
+    float kLight::getLightTextureScrollSpeed()
+    {
+        return lightTextureScrollSpeed;
+    }
+
+    void kLight::setLightTextureScrollSpeed(float newValue)
+    {
+        lightTextureScrollSpeed = newValue;
+    }
+
+    kVec2 kLight::getLightTextureScrollDirection()
+    {
+        return lightTextureScrollDirection;
+    }
+
+    void kLight::setLightTextureScrollDirection(kVec2 newDirection)
+    {
+        lightTextureScrollDirection = newDirection;
+    }
+
+    bool kLight::getLightTextureColored()
+    {
+        return lightTextureColored;
+    }
+
+    void kLight::setLightTextureColored(bool newValue)
+    {
+        lightTextureColored = newValue;
+    }
+
+    bool kLight::getCastShadows()
+    {
+        return castShadows;
+    }
+
+    void kLight::setCastShadows(bool newValue)
+    {
+        castShadows = newValue;
+    }
+
+    float kLight::getShadowDistance()
+    {
+        return shadowDistance;
+    }
+
+    void kLight::setShadowDistance(float newValue)
+    {
+        shadowDistance = newValue;
     }
 
     json kLight::serialize()
@@ -128,6 +218,17 @@ namespace kemena
         data["direction"]= {{"x", direction.x}, {"y", direction.y}, {"z", direction.z}};
         data["cut_off"]       = cutOff;
         data["outer_cut_off"] = outerCutOff;
+        data["distance"]      = distance;
+
+        data["light_texture"]                  = lightTextureUuid;
+        data["light_texture_scale"]            = lightTextureScale;
+        data["light_texture_scroll_speed"]     = lightTextureScrollSpeed;
+        data["light_texture_scroll_direction"] = {
+            {"x", lightTextureScrollDirection.x},
+            {"y", lightTextureScrollDirection.y}};
+        data["light_texture_colored"]          = lightTextureColored;
+        data["cast_shadows"]                   = castShadows;
+        data["shadow_distance"]                = shadowDistance;
 
         return data;
     }

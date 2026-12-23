@@ -358,6 +358,17 @@ namespace kemena
             float fogColorG = 0.72f;
             float fogColorB = 0.82f;
 
+            // Ray-marched volumetric fog (uses the 3D noise texture, local light
+            // shadow maps and the sun direction). Requires fogScattering = true.
+            bool  fogVolumetric = false;
+            float fogNoiseScale = 0.08f;
+            float fogNoiseStrength = 0.55f;
+            float fogNoiseSpeed = 0.05f;
+            float fogHeightFalloff = 0.03f;
+            float fogMaxDistance = 100.0f;
+            int   fogSteps = 32;
+            float fogLightStrength = 1.0f;
+
             bool refraction = false;
             float refractionStrength = 0.5f;
             float refractionScale = 6.0f;
@@ -428,8 +439,134 @@ namespace kemena
         /** @brief Replaces this camera's screen-space effect settings. */
         void setScreenEffects(const kScreenEffects &effects) { screenEffects = effects; }
 
+        // ------------------------------------------------------------------
+        // Camera presentation effects (screen fade + camera shake)
+        // ------------------------------------------------------------------
+
+        /**
+         * @brief Easing curve used by camera fade transitions.
+         */
+        enum class kCameraEase
+        {
+            Linear,           ///< Constant speed.
+            EaseIn,           ///< Slow start, accelerating (quadratic).
+            EaseOut,          ///< Fast start, decelerating (quadratic).
+            EaseInOut,        ///< Slow start and end (quadratic in/out).
+            SineIn,           ///< Sinusoidal ease-in.
+            SineOut,          ///< Sinusoidal ease-out.
+            SineInOut,        ///< Sinusoidal ease-in-out.
+            CubicIn,          ///< Cubic ease-in.
+            CubicOut,         ///< Cubic ease-out.
+            CubicInOut,       ///< Cubic ease-in-out.
+            QuintIn,          ///< Quintic ease-in (very slow start).
+            QuintOut,         ///< Quintic ease-out (very long tail).
+            QuintInOut,       ///< Quintic ease-in-out.
+            Exponential,      ///< Exponential ease-out (fast attack, long tail).
+            ExponentialIn,    ///< Exponential ease-in.
+            ExponentialInOut, ///< Exponential ease-in-out.
+            SmoothStep,       ///< 3t^2 - 2t^3.
+            SmootherStep,     ///< 6t^5 - 15t^4 + 10t^3.
+            BounceOut,        ///< Decelerating bounce at the end.
+            ElasticOut        ///< Springy overshoot at the end.
+        };
+
+        /**
+         * @brief Evaluates an easing curve for normalised time @p t.
+         * @param ease Easing curve to apply.
+         * @param t    Normalised time in [0,1] (clamped).
+         * @return Eased value (BounceOut/ElasticOut overshoot slightly past 1).
+         */
+        static float applyEase(kCameraEase ease, float t);
+
+        /**
+         * @brief Fades the screen in from @p color (opaque) to fully transparent.
+         *
+         * The overlay starts fully covered by @p color and animates to alpha 0
+         * over @p duration seconds, revealing the scene. A duration of 0 applies
+         * the end state immediately.
+         *
+         * @param color    Display-referred RGB overlay colour (0..1).
+         * @param duration Transition length in seconds.
+         * @param ease     Easing curve for the transition.
+         */
+        void fadeIn(kVec3 color, float duration, kCameraEase ease = kCameraEase::Linear);
+
+        /**
+         * @brief Fades the screen out to @p color (opaque).
+         *
+         * The overlay animates from the current fade opacity to full opacity
+         * with @p color over @p duration seconds.
+         *
+         * @param color    Display-referred RGB overlay colour (0..1).
+         * @param duration Transition length in seconds.
+         * @param ease     Easing curve for the transition.
+         */
+        void fadeOut(kVec3 color, float duration, kCameraEase ease = kCameraEase::Linear);
+
+        /**
+         * @brief Fades the overlay to an arbitrary opacity.
+         * @param alpha    Target overlay opacity in [0,1] (0 = clear, 1 = solid).
+         * @param color    Display-referred RGB overlay colour (0..1).
+         * @param duration Transition length in seconds (0 = instant).
+         * @param ease     Easing curve for the transition.
+         */
+        void fadeTo(float alpha, kVec3 color, float duration, kCameraEase ease = kCameraEase::Linear);
+
+        /** @brief Stops any running fade transition, keeping the current opacity. */
+        void cancelFade();
+
+        /** @brief Sets the fade overlay immediately, without animating. */
+        void setFade(float alpha, kVec3 color = kVec3(0.0f));
+
+        /** @brief True while a fade transition is running. */
+        bool isFading() const { return fadeActive; }
+
+        /** @brief Current fade overlay opacity (0 = clear, 1 = fully covered). */
+        float getFadeAlpha() const { return fadeAlpha; }
+
+        /** @brief Current fade overlay colour (display-referred RGB). */
+        kVec3 getFadeColor() const { return fadeColor; }
+
+        /**
+         * @brief Starts a procedural camera shake.
+         *
+         * The shake offsets the view matrix (position plus a small rotational
+         * kick) for @p duration seconds with a quadratic falloff. It never
+         * modifies the camera's transform, so the authored pose is preserved.
+         *
+         * @param strength  Peak positional displacement in world units.
+         * @param duration  Shake length in seconds.
+         * @param frequency Oscillation speed in Hz (default 25).
+         */
+        void shake(float strength, float duration, float frequency = 25.0f);
+
+        /** @brief Stops a running shake immediately. */
+        void stopShake();
+
+        /** @brief True while a shake is running. */
+        bool isShaking() const { return shakeActive; }
+
+        /** @brief Current camera-local positional shake offset (world units). */
+        kVec3 getShakeOffset() const;
+
+        /**
+         * @brief Advances the fade and shake timers.
+         *
+         * Call once per frame with the frame delta time. kWorld::updateScripts()
+         * ticks every registered camera automatically; call this directly when
+         * driving the camera from a custom loop.
+         *
+         * @param deltaTime Seconds since the previous frame.
+         */
+        void update(float deltaTime);
+
     protected:
     private:
+        /// Builds the view-space transform for the active shake (identity when idle).
+        kMat4 computeShakeTransform() const;
+        /// Writes the current camera-local shake position and Euler angles (radians).
+        void computeShakePose(kVec3 &outPosition, kVec3 &outAngles) const;
+
         kCameraType cameraType;
         kVec3  lookAt      = kVec3(0.0f, 0.0f, 0.0f); ///< Look-at target (locked mode).
         float fov         = 45.0f;                   ///< Vertical FOV in degrees.
@@ -452,6 +589,24 @@ namespace kemena
         // camera; never parented into the scene graph or serialized.
         kCamera *planarReflectionCamera = nullptr;
         bool    planarMirrorInternal = false;        ///< True for the hidden mirror camera itself.
+
+        // Screen fade overlay state (fadeIn / fadeOut / fadeTo).
+        float       fadeAlpha    = 0.0f;             ///< Current overlay opacity (0..1).
+        kVec3       fadeColor    = kVec3(0.0f);      ///< Current overlay colour (display-referred).
+        bool        fadeActive   = false;            ///< True while a fade transition is running.
+        float       fadeElapsed  = 0.0f;             ///< Seconds since the fade started.
+        float       fadeDuration = 0.0f;             ///< Fade length in seconds.
+        float       fadeFromAlpha = 0.0f;            ///< Opacity at the start of the fade.
+        float       fadeToAlpha   = 0.0f;            ///< Opacity at the end of the fade.
+        kCameraEase fadeEase      = kCameraEase::Linear; ///< Easing curve of the fade.
+
+        // Procedural camera shake state.
+        bool  shakeActive    = false;                ///< True while a shake is running.
+        float shakeStrength  = 0.0f;                 ///< Peak positional displacement (world units).
+        float shakeDuration  = 0.0f;                 ///< Shake length in seconds.
+        float shakeElapsed   = 0.0f;                 ///< Seconds since the shake started.
+        float shakeFrequency = 25.0f;                ///< Oscillation speed in Hz.
+        float shakeTime      = 0.0f;                 ///< Noise phase accumulator (seconds).
     };
 }
 

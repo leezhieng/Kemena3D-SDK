@@ -238,6 +238,16 @@ namespace kemena
                 driver->deleteBuffer(quadEbo);
                 quadEbo = 0;
             }
+            if (worldUiVao)
+            {
+                driver->deleteVertexArray(worldUiVao);
+                worldUiVao = 0;
+            }
+            if (worldUiVbo)
+            {
+                driver->deleteBuffer(worldUiVbo);
+                worldUiVbo = 0;
+            }
         }
 
         if (enableShadow)
@@ -262,6 +272,22 @@ namespace kemena
                 driver->deleteFBOTexture(dynamicShadowTexArray);
                 dynamicShadowTexArray = 0;
             }
+            if (localShadowFbo)
+            {
+                driver->deleteFramebuffer(localShadowFbo);
+                localShadowFbo = 0;
+            }
+            if (localShadowTexArray)
+            {
+                driver->deleteFBOTexture(localShadowTexArray);
+                localShadowTexArray = 0;
+            }
+        }
+
+        if (fogNoiseTex3D)
+        {
+            driver->deleteTexture(fogNoiseTex3D);
+            fogNoiseTex3D = 0;
         }
 
         if (enablePicking)
@@ -757,6 +783,10 @@ void main()
         screenPostScene = scene;
         if (deltaTime > 0.0f)
             lastRenderDeltaTime = deltaTime;
+        // Animated light cookies scroll their UVs with this clock. Clamp the
+        // step like the lens effects so a long frame hitch does not jump the
+        // pattern across the scene.
+        lightCookieTime += glm::clamp(deltaTime, 0.0f, 0.25f);
 
         // Primary directional light, used by the post pass for contact shadows
         // and screen-space fog scattering. The direction follows the same
@@ -807,6 +837,11 @@ void main()
         planarReflectionTexture = 0;
         renderPlanarReflection(world, scene, width, height);
 
+        // Local shadow state is rebuilt every frame. -1 means the lit shaders
+        // skip spot/point shadow sampling entirely.
+        spotShadowLightIndex = -1;
+        pointShadowLightIndex = -1;
+
         // Render shadow scene (cascaded shadow mapping)
         if (enableShadow && shadowShader != nullptr && world->getMainCamera() != nullptr)
         {
@@ -838,7 +873,8 @@ void main()
             for (size_t i = 0; i < scene->getLights().size(); ++i)
             {
                 kLight *lt = scene->getLights().at(i);
-                if (lt && lt->getActive() && lt->getLightType() == kLightType::LIGHT_TYPE_SUN)
+                if (lt && lt->getActive() && lt->getLightType() == kLightType::LIGHT_TYPE_SUN &&
+                    lt->getCastShadows())
                 {
                     // Refresh the sun's world transform so a nested sun light
                     // inherits its parent chain's rotation.
@@ -980,6 +1016,180 @@ void main()
                                                std::max(halfW, halfH), zExtent, deltaTime,
                                                true);
                         shadowShader->unuse();
+                    }
+                }
+            }
+        }
+
+        // -------------------------------------------------------------
+        // Local drop shadows: first shadow-casting spot + first point light.
+        // One 7-layer depth array: layer 0 is the spot map, layers 1..6 are
+        // the six cube faces of the point light. The array is bound in a high
+        // texture unit (16+) so it never collides with the 0..15 manager.
+        // -------------------------------------------------------------
+        if (enableShadow && shadowShader != nullptr && world->getMainCamera() != nullptr)
+        {
+            if (!localShadowSupported && driver->getMaxTextureUnits() > localShadowTextureUnit)
+                localShadowSupported = true;
+
+            if (localShadowSupported)
+            {
+                if (localShadowTexArray == 0)
+                {
+                    localShadowTexArray = driver->createFBODepthTextureArray(
+                        kLocalShadowResolution, kLocalShadowResolution, kLocalShadowLayers);
+                    if (localShadowFbo == 0)
+                        localShadowFbo = driver->createFramebuffer();
+                    if (localShadowTexArray != 0 && localShadowFbo != 0)
+                    {
+                        // Depth-only pass: do not rely on whatever depth state
+                        // the previous frame's post pass left behind. Without
+                        // depth test/write the shadow map keeps the last-drawn
+                        // surface instead of the nearest caster.
+                        driver->setDepthTest(true);
+                        driver->setDepthWrite(true);
+                        driver->setBlend(false);
+                        driver->setCullFace(true);
+                        driver->bindFramebuffer(localShadowFbo);
+                        driver->attachFBODepthTextureLayer(localShadowFbo, localShadowTexArray, 0);
+                        if (!driver->isFramebufferComplete())
+                        {
+                            std::cerr << "Local shadow framebuffer is incomplete" << std::endl;
+                            driver->deleteFBOTexture(localShadowTexArray);
+                            localShadowTexArray = 0;
+                            localShadowSupported = false;
+                        }
+                        driver->unbindFramebuffer();
+                    }
+                    else
+                    {
+                        localShadowSupported = false;
+                    }
+                }
+
+                if (localShadowSupported && localShadowTexArray != 0)
+                {
+                    // Pick the first active shadow-casting light of each type.
+                    // The index must match the main pass's light-array index.
+                    int spotCounter = 0, pointCounter = 0;
+                    int spotShadowIdx = -1, pointShadowIdx = -1;
+                    kLight *spotLight = nullptr;
+                    kLight *pointLight = nullptr;
+                    for (kLight *lt : scene->getLights())
+                    {
+                        if (lt == nullptr || !lt->getActive())
+                            continue;
+                        if (lt->getLightType() == LIGHT_TYPE_SPOT)
+                        {
+                            if (spotShadowIdx < 0 && lt->getCastShadows())
+                            {
+                                spotShadowIdx = spotCounter;
+                                spotLight = lt;
+                            }
+                            ++spotCounter;
+                        }
+                        else if (lt->getLightType() == LIGHT_TYPE_POINT)
+                        {
+                            if (pointShadowIdx < 0 && lt->getCastShadows())
+                            {
+                                pointShadowIdx = pointCounter;
+                                pointLight = lt;
+                            }
+                            ++pointCounter;
+                        }
+                    }
+
+                    const float shadowNear = 0.05f;
+
+                    if (spotLight != nullptr && spotShadowIdx < 32)
+                    {
+                        spotLight->calculateModelMatrix();
+                        const kVec3 lightPos = spotLight->getGlobalPosition();
+                        const kVec3 lightDir = glm::normalize(
+                            spotLight->getGlobalRotation() * kVec3(0.0f, -1.0f, 0.0f));
+                        const float outerCos = glm::clamp(spotLight->getOuterCutOff(), -1.0f, 1.0f);
+                        const float halfFov = glm::acos(outerCos) + glm::radians(2.0f);
+                        const float fov = glm::clamp(2.0f * halfFov,
+                                                     glm::radians(1.0f), glm::radians(170.0f));
+                        float shadowFar = spotLight->getShadowDistance();
+                        if (shadowFar <= 0.0f)
+                            shadowFar = spotLight->getDistance() > 0.0f
+                                            ? spotLight->getDistance()
+                                            : 50.0f;
+                        shadowFar = std::max(shadowFar, 0.2f);
+
+                        const kVec3 up = (std::abs(glm::dot(lightDir, kVec3(0, 1, 0))) > 0.99f)
+                                             ? kVec3(1, 0, 0)
+                                             : kVec3(0, 1, 0);
+                        const kMat4 lightView = glm::lookAt(lightPos, lightPos + lightDir, up);
+                        const kMat4 lightProj = glm::perspective(fov, 1.0f, shadowNear, shadowFar);
+                        const kMat4 lightSpace = lightProj * lightView;
+
+                        driver->setDepthTest(true);
+                        driver->setDepthWrite(true);
+                        driver->setBlend(false);
+                        driver->setCullFace(true);
+                        driver->bindFramebuffer(localShadowFbo);
+                        driver->attachFBODepthTextureLayer(localShadowFbo, localShadowTexArray, 0);
+                        driver->setViewport(0, 0, kLocalShadowResolution, kLocalShadowResolution);
+                        driver->clear(false, true, false);
+                        shadowShader->use();
+                        // Pass a generous culling bound: a perspective slice has
+                        // no orthographic box, so keep every caster in range.
+                        renderSceneGraphShadow(world, scene, scene->getRootNode(),
+                                               lightSpace, lightView, shadowFar, shadowFar,
+                                               deltaTime);
+                        shadowShader->unuse();
+
+                        spotShadowMatrix = lightSpace;
+                        spotShadowLightIndex = spotShadowIdx;
+                    }
+
+                    if (pointLight != nullptr && pointShadowIdx < 32)
+                    {
+                        pointLight->calculateModelMatrix();
+                        const kVec3 lightPos = pointLight->getGlobalPosition();
+                        float shadowFar = pointLight->getShadowDistance() > 0.0f
+                                              ? pointLight->getShadowDistance()
+                                              : 50.0f;
+                        shadowFar = std::max(shadowFar, 0.2f);
+
+                        // OpenGL-style cube face directions; the shader's face
+                        // selection/UV formulas mirror these exact view cameras.
+                        static const kVec3 kFaceDir[6] = {
+                            kVec3(1, 0, 0), kVec3(-1, 0, 0),
+                            kVec3(0, 1, 0), kVec3(0, -1, 0),
+                            kVec3(0, 0, 1), kVec3(0, 0, -1)};
+                        static const kVec3 kFaceUp[6] = {
+                            kVec3(0, 1, 0), kVec3(0, 1, 0),
+                            kVec3(0, 0, 1), kVec3(0, 0, -1),
+                            kVec3(0, 1, 0), kVec3(0, 1, 0)};
+                        const kMat4 lightProj = glm::perspective(
+                            glm::radians(90.0f), 1.0f, shadowNear, shadowFar);
+
+                        driver->setDepthTest(true);
+                        driver->setDepthWrite(true);
+                        driver->setBlend(false);
+                        driver->setCullFace(true);
+                        driver->bindFramebuffer(localShadowFbo);
+                        shadowShader->use();
+                        for (int face = 0; face < 6; ++face)
+                        {
+                            const kMat4 lightView = glm::lookAt(
+                                lightPos, lightPos + kFaceDir[face], kFaceUp[face]);
+                            const kMat4 lightSpace = lightProj * lightView;
+                            driver->attachFBODepthTextureLayer(
+                                localShadowFbo, localShadowTexArray, 1 + face);
+                            driver->setViewport(0, 0, kLocalShadowResolution, kLocalShadowResolution);
+                            driver->clear(false, true, false);
+                            renderSceneGraphShadow(world, scene, scene->getRootNode(),
+                                                   lightSpace, lightView, shadowFar, shadowFar,
+                                                   deltaTime);
+                        }
+                        shadowShader->unuse();
+
+                        pointShadowFar = shadowFar;
+                        pointShadowLightIndex = pointShadowIdx;
                     }
                 }
             }
@@ -1310,6 +1520,12 @@ void main()
         if (currentNode->getType() == kNodeType::NODE_TYPE_MESH)
         {
             kMesh *currentMesh = (kMesh *)currentNode;
+            // Refresh the inverse-transpose normal matrix from the world
+            // transform computed above. Without this the shader's world-space
+            // normal (v_N) — and the tangent frame derived from it for normal
+            // mapping — stays at whatever transform existed when the VBO was
+            // first built, so rotated/scaled objects light incorrectly.
+            currentMesh->calculateNormalMatrix();
 
             if (currentMesh->getLoaded() && currentMesh->getMaterial() != nullptr)
             {
@@ -1389,6 +1605,28 @@ void main()
                     shader->setValue("projectionMatrix", world->getMainCamera()->getProjectionMatrix());
                     shader->setValue("viewPos", world->getMainCamera()->getGlobalPosition());
 
+                    // Generic 3D-texture / volume shaders raymarch in object
+                    // space. Only a material that actually declares a sampler3D
+                    // pays for the inverse-model matrix and AABB upload.
+                    bool hasVolumeSampler = false;
+                    for (const auto &pv : currentMesh->getMaterial()->getParams())
+                        if (pv.second.type == kMaterialParamType::SAMPLER3D)
+                        {
+                            hasVolumeSampler = true;
+                            break;
+                        }
+                    if (hasVolumeSampler)
+                    {
+                        shader->setValue("inverseModelMatrix",
+                                         glm::inverse(currentMesh->getModelMatrixWorld()));
+                        const kAABB &lb = currentMesh->getLocalAABB();
+                        if (lb.isValid())
+                        {
+                            shader->setValue("volumeBoundsMin", lb.min);
+                            shader->setValue("volumeBoundsMax", lb.max);
+                        }
+                    }
+
                     shader->setValue("material.tiling", currentMesh->getMaterial()->getUvTiling());
                     shader->setValue("material.ambient", currentMesh->getMaterial()->getAmbientColor());
                     shader->setValue("material.diffuse", currentMesh->getMaterial()->getDiffuseColor());
@@ -1427,6 +1665,18 @@ void main()
 
                     // Lights
                     int countSun = 0, countPoint = 0, countSpot = 0;
+                    // Textured lights (cookies/gobos) are gathered in upload
+                    // order. The shader applies at most K_MAX_COOKIE_LIGHTS of
+                    // them; texture units are assigned after the material's
+                    // sampler parameters so they never collide.
+                    struct LightCookiePick
+                    {
+                        int type;      // 0 = sun, 1 = point, 2 = spot
+                        int index;     // index inside that light array
+                        kLight *light;
+                    };
+                    std::vector<LightCookiePick> cookiePicks;
+                    constexpr int kMaxShaderLights = 32;
                     for (size_t j = 0; j < scene->getLights().size(); ++j)
                     {
                         kLight *light = scene->getLights().at(j);
@@ -1440,15 +1690,21 @@ void main()
 
                         if (light->getLightType() == LIGHT_TYPE_SUN)
                         {
+                            if (countSun >= kMaxShaderLights)
+                                continue;
                             kString idx = std::to_string(countSun);
                             shader->setValue("sunLights[" + idx + "].power", light->getPower());
                             shader->setValue("sunLights[" + idx + "].direction", glm::normalize(light->getGlobalRotation() * kVec3(0.0f, -1.0f, 0.0f)));
                             shader->setValue("sunLights[" + idx + "].diffuse", light->getDiffuseColor());
                             shader->setValue("sunLights[" + idx + "].specular", light->getSpecularColor());
+                            if (light->getLightTexture() != nullptr)
+                                cookiePicks.push_back({0, countSun, light});
                             countSun++;
                         }
                         else if (light->getLightType() == LIGHT_TYPE_POINT)
                         {
+                            if (countPoint >= kMaxShaderLights)
+                                continue;
                             kString idx = std::to_string(countPoint);
                             shader->setValue("pointLights[" + idx + "].power", light->getPower());
                             shader->setValue("pointLights[" + idx + "].position", light->getGlobalPosition());
@@ -1457,21 +1713,28 @@ void main()
                             shader->setValue("pointLights[" + idx + "].quadratic", light->getQuadratic());
                             shader->setValue("pointLights[" + idx + "].diffuse", light->getDiffuseColor());
                             shader->setValue("pointLights[" + idx + "].specular", light->getSpecularColor());
+                            if (light->getLightTexture() != nullptr)
+                                cookiePicks.push_back({1, countPoint, light});
                             countPoint++;
                         }
                         else if (light->getLightType() == LIGHT_TYPE_SPOT)
                         {
+                            if (countSpot >= kMaxShaderLights)
+                                continue;
                             kString idx = std::to_string(countSpot);
                             shader->setValue("spotLights[" + idx + "].power", light->getPower());
                             shader->setValue("spotLights[" + idx + "].position", light->getGlobalPosition());
                             shader->setValue("spotLights[" + idx + "].direction", glm::normalize(light->getGlobalRotation() * kVec3(0.0f, -1.0f, 0.0f)));
                             shader->setValue("spotLights[" + idx + "].cutOff", light->getCutOff());
                             shader->setValue("spotLights[" + idx + "].outerCutOff", light->getOuterCutOff());
+                            shader->setValue("spotLights[" + idx + "].distance", light->getDistance());
                             shader->setValue("spotLights[" + idx + "].constant", light->getConstant());
                             shader->setValue("spotLights[" + idx + "].linear", light->getLinear());
                             shader->setValue("spotLights[" + idx + "].quadratic", light->getQuadratic());
                             shader->setValue("spotLights[" + idx + "].diffuse", light->getDiffuseColor());
                             shader->setValue("spotLights[" + idx + "].specular", light->getSpecularColor());
+                            if (light->getLightTexture() != nullptr)
+                                cookiePicks.push_back({2, countSpot, light});
                             countSpot++;
                         }
                     }
@@ -1525,7 +1788,12 @@ void main()
                     // its direction from the fragment, distance and baked
                     // intensity so surfaces blend smoothly between probes
                     // instead of popping to one probe's colour.
-                    constexpr int kMaxLightProbeUniforms = 32;
+                    // Keep this in sync with K_MAX_LIGHT_PROBES in the GLSL
+                    // shaders. The OpenGL fragment stage has a 1024 constant
+                    // register budget, and 32 probes (7 scalar arrays) pushed
+                    // mesh_phong/mesh_pbr over it once the spotlight distance
+                    // field was added.
+                    constexpr int kMaxLightProbeUniforms = 24;
                     std::vector<float> probePosX(kMaxLightProbeUniforms, 0.0f);
                     std::vector<float> probePosY(kMaxLightProbeUniforms, 0.0f);
                     std::vector<float> probePosZ(kMaxLightProbeUniforms, 0.0f);
@@ -1536,11 +1804,11 @@ void main()
                     int lightProbeCount = 0;
                     if (!useMeshLightmap)
                     {
-                        // Rank probes by distance only. Scenes with <= 32 baked
+                        // Rank probes by distance only. Scenes with <= 24 baked
                         // light probes bind the exact same global set on every
                         // mesh, and the shader's inverse-distance kernel blends
                         // them continuously per fragment. Larger scenes still
-                        // get the nearest 32, keeping the set stable across
+                        // get the nearest 24, keeping the set stable across
                         // adjacent meshes. No hard radius cutoff so the blend
                         // never pops as a probe enters/leaves range.
                         struct ProbeCandidate
@@ -1730,8 +1998,7 @@ void main()
                     shader->setValue("has_specularMap", false);
                     shader->setValue("has_glossinessMap", false);
                     shader->setValue("has_emissiveMap", false);
-                    shader->setValue("has_metallicRoughnessMap", false);
-                    shader->setValue("has_aoMap", false);
+                    shader->setValue("has_metalRoughAOMap", false);
 
                     // Texture units: material textures take 0..N-1, shadow
                     // array sits at a fixed high unit so sampler2D defaults
@@ -1937,7 +2204,115 @@ void main()
                                 paramTexUnit++;
                             }
                             break;
+                        case kMaterialParamType::SAMPLER3D:
+                            if (p.texture && paramTexUnit < 7)
+                            {
+                                int unit = driver->getTextureUnitForSampler(
+                                    shader->getShaderProgram(), pn);
+                                if (unit < 0)
+                                {
+                                    unit = paramTexUnit;
+                                    shader->setValue(pn, unit);
+                                }
+                                driver->bindTexture3D(unit, p.texture->getTextureID());
+                                shader->setValue("has_" + pn, true);
+                                paramTexUnit++;
+                            }
+                            break;
                         }
+                    }
+
+                    // Textured lights (cookies/gobos). Units 4..6 are free for
+                    // typical PBR/Phong materials (sampler params occupy 0..N-1,
+                    // planar/shadows/skybox/lightmap/probes sit at 7..15). If a
+                    // material uses more sampler params, use whatever tail of
+                    // 4..6 is still free.
+                    int cookieBase = -1;
+                    int cookieApplied = 0;
+                    {
+                        constexpr int kMaxCookieLights = 3; // K_MAX_COOKIE_LIGHTS in the shaders
+                        cookieBase = std::max(4, paramTexUnit);
+                        const int cookieAvail = std::max(0, 7 - cookieBase);
+                        cookieApplied = std::min(
+                            std::min((int)cookiePicks.size(), kMaxCookieLights),
+                            cookieAvail);
+
+                        for (int c = 0; c < kMaxCookieLights; ++c)
+                        {
+                            const std::string ci = std::to_string(c);
+                            if (c < cookieApplied)
+                            {
+                                const LightCookiePick &pick = cookiePicks[(size_t)c];
+                                kLight *cl = pick.light;
+                                kTexture2D *ct = cl->getLightTexture();
+                                const int unit = cookieBase + c;
+                                driver->bindTexture2D(unit, ct->getTextureID());
+                                shader->setValue("cookieMap" + ci, unit);
+
+                                // Sun/spot project the cookie in the light's
+                                // local X/Z plane; point lights use an
+                                // equirectangular map, so their axes are unused.
+                                kVec3 right(1.0f, 0.0f, 0.0f);
+                                kVec3 up(0.0f, 0.0f, 1.0f);
+                                if (pick.type != 1)
+                                {
+                                    const kQuat rot = cl->getGlobalRotation();
+                                    right = glm::normalize(rot * kVec3(1.0f, 0.0f, 0.0f));
+                                    up = glm::normalize(rot * kVec3(0.0f, 0.0f, 1.0f));
+                                }
+                                kVec2 sdir = cl->getLightTextureScrollDirection();
+                                const float slen = glm::length(sdir);
+                                if (slen > 1e-5f)
+                                    sdir /= slen;
+                                else
+                                    sdir = kVec2(0.0f, 0.0f);
+                                const kVec2 vel = sdir * cl->getLightTextureScrollSpeed();
+                                const kVec3 cpos = cl->getGlobalPosition();
+
+                                shader->setValue("cookieLightInfo[" + ci + "]",
+                                                 kVec4((float)pick.type, (float)pick.index,
+                                                       cl->getLightTextureColored() ? 1.0f : 0.0f,
+                                                       cl->getLightTextureScale()));
+                                shader->setValue("cookieLightPos[" + ci + "]",
+                                                 kVec4(cpos.x, cpos.y, cpos.z, 0.0f));
+                                shader->setValue("cookieLightRight[" + ci + "]",
+                                                 kVec4(right.x, right.y, right.z, vel.x));
+                                shader->setValue("cookieLightUp[" + ci + "]",
+                                                 kVec4(up.x, up.y, up.z, vel.y));
+                            }
+                            else
+                            {
+                                // Clear stale descriptors so a shader program
+                                // reused by a non-cookie draw can never sample
+                                // an old slot (the count guard also covers it).
+                                shader->setValue("cookieLightInfo[" + ci + "]",
+                                                 kVec4(0.0f, 0.0f, 0.0f, 1.0f));
+                                shader->setValue("cookieLightPos[" + ci + "]", kVec4(0.0f));
+                                shader->setValue("cookieLightRight[" + ci + "]",
+                                                 kVec4(1.0f, 0.0f, 0.0f, 0.0f));
+                                shader->setValue("cookieLightUp[" + ci + "]",
+                                                 kVec4(0.0f, 0.0f, 1.0f, 0.0f));
+                            }
+                        }
+                        shader->setValue("cookieLightCount", cookieApplied);
+                        shader->setValue("cookieTime", lightCookieTime);
+                    }
+
+                    // Local spot/point drop shadows. With no shadow-casting
+                    // light the indices stay -1 and the shader skips sampling.
+                    {
+                        if (localShadowSupported && localShadowTexArray != 0)
+                        {
+                            driver->bindTexture2DArray(localShadowTextureUnit,
+                                                       localShadowTexArray);
+                            shader->setValue("localShadowMapArray", localShadowTextureUnit);
+                        }
+                        shader->setValue("spotShadowLightIndex", spotShadowLightIndex);
+                        shader->setValue("pointShadowLightIndex", pointShadowLightIndex);
+                        shader->setValue("spotShadowMatrix", spotShadowMatrix);
+                        shader->setValue("pointShadowFar", pointShadowFar);
+                        shader->setValue("localShadowResolution",
+                                         (float)kLocalShadowResolution);
                     }
 
                     // Real-time planar reflection target (projectively sampled on
@@ -2007,6 +2382,7 @@ void main()
                         driver->unbindTexture2D(k);
                         driver->unbindTexture2DArray(k);
                         driver->unbindTextureCube(k);
+                        driver->unbindTexture3D(k);
                     }
                     for (int i = kMaxReflectionProbes - 1; i >= 0; --i)
                         if (reflBound[i])
@@ -2017,6 +2393,10 @@ void main()
                         driver->unbindTextureCube(skyboxUnit);
                     driver->unbindTexture2D(lightmapUnit);
                     driver->unbindTexture2D(planarUnit);
+                    for (int c = 0; c < cookieApplied; ++c)
+                        driver->unbindTexture2D(cookieBase + c);
+                    if (localShadowSupported && localShadowTexArray != 0)
+                        driver->unbindTexture2DArray(localShadowTextureUnit);
 
                     shader->unuse();
                 }
@@ -2132,6 +2512,7 @@ void main()
                             shader->setValue("spotLights[" + idx + "].direction", glm::normalize(light->getGlobalRotation() * kVec3(0.0f, -1.0f, 0.0f)));
                             shader->setValue("spotLights[" + idx + "].cutOff", light->getCutOff());
                             shader->setValue("spotLights[" + idx + "].outerCutOff", light->getOuterCutOff());
+                            shader->setValue("spotLights[" + idx + "].distance", light->getDistance());
                             shader->setValue("spotLights[" + idx + "].constant", light->getConstant());
                             shader->setValue("spotLights[" + idx + "].linear", light->getLinear());
                             shader->setValue("spotLights[" + idx + "].quadratic", light->getQuadratic());
@@ -2143,6 +2524,12 @@ void main()
                     shader->setValue("sunLightNum", countSun);
                     shader->setValue("pointLightNum", countPoint);
                     shader->setValue("spotLightNum", countSpot);
+                    // Decals do not project light cookies; reset the count so a
+                    // shader program shared with a mesh draw never samples a
+                    // stale cookie slot.
+                    shader->setValue("cookieLightCount", 0);
+                    shader->setValue("spotShadowLightIndex", -1);
+                    shader->setValue("pointShadowLightIndex", -1);
 
                     // Scene ambient + skybox IBL ambient (used by PBR/Phong).
                     shader->setValue("sceneAmbient", scene->getAmbientLightColor());
@@ -2191,8 +2578,7 @@ void main()
                     shader->setValue("has_specularMap", false);
                     shader->setValue("has_glossinessMap", false);
                     shader->setValue("has_emissiveMap", false);
-                    shader->setValue("has_metallicRoughnessMap", false);
-                    shader->setValue("has_aoMap", false);
+                    shader->setValue("has_metalRoughAOMap", false);
 
                     // Material textures (unit 0..N-1).
                     size_t texCount = mat->getTextures().size();
@@ -2274,6 +2660,21 @@ void main()
                                 paramTexUnit++;
                             }
                             break;
+                        case kMaterialParamType::SAMPLER3D:
+                            if (p.texture && paramTexUnit < 8)
+                            {
+                                int unit = driver->getTextureUnitForSampler(
+                                    shader->getShaderProgram(), pn);
+                                if (unit < 0)
+                                {
+                                    unit = paramTexUnit;
+                                    shader->setValue(pn, unit);
+                                }
+                                driver->bindTexture3D(unit, p.texture->getTextureID());
+                                shader->setValue("has_" + pn, true);
+                                paramTexUnit++;
+                            }
+                            break;
                         }
                     }
 
@@ -2294,6 +2695,7 @@ void main()
                     {
                         driver->unbindTexture2D(k);
                         driver->unbindTextureCube(k);
+                        driver->unbindTexture3D(k);
                     }
                     if (decalSkyboxBound)
                         driver->unbindTextureCube(9);
@@ -3115,16 +3517,102 @@ void main() {}
         return screenPostActive;
     }
 
+    void kRenderer::ensureFogNoiseTexture()
+    {
+        if (fogNoiseTex3D != 0 || driver == nullptr)
+            return;
+        const int N = 32;
+        const auto hash3 = [](int x, int y, int z, int seed) -> float
+        {
+            uint32_t h = (uint32_t)x * 374761393u + (uint32_t)y * 668265263u +
+                         (uint32_t)z * 2147483647u + (uint32_t)seed;
+            h = (h ^ (h >> 13)) * 1274126177u;
+            h ^= h >> 16;
+            return (float)(h & 0xFFFFFFu) / 16777215.0f;
+        };
+        const auto vnoise = [&](int x, int y, int z, int period, int seed) -> float
+        {
+            const int cells = std::max(1, N / period);
+            auto wrap = [cells](int v) { v %= cells; return v < 0 ? v + cells : v; };
+            int cx = x / period, cy = y / period, cz = z / period;
+            float tx = (float)(x % period) / (float)period;
+            float ty = (float)(y % period) / (float)period;
+            float tz = (float)(z % period) / (float)period;
+            tx = tx * tx * (3.0f - 2.0f * tx);
+            ty = ty * ty * (3.0f - 2.0f * ty);
+            tz = tz * tz * (3.0f - 2.0f * tz);
+            int x0 = wrap(cx), x1 = wrap(cx + 1);
+            int y0 = wrap(cy), y1 = wrap(cy + 1);
+            int z0 = wrap(cz), z1 = wrap(cz + 1);
+            auto l = [&](int a, int b, int c) { return hash3(a, b, c, seed); };
+            float c00 = l(x0, y0, z0) * (1 - tx) + l(x1, y0, z0) * tx;
+            float c10 = l(x0, y1, z0) * (1 - tx) + l(x1, y1, z0) * tx;
+            float c01 = l(x0, y0, z1) * (1 - tx) + l(x1, y0, z1) * tx;
+            float c11 = l(x0, y1, z1) * (1 - tx) + l(x1, y1, z1) * tx;
+            float c0 = c00 * (1 - ty) + c10 * ty;
+            float c1 = c01 * (1 - ty) + c11 * ty;
+            return c0 * (1 - tz) + c1 * tz;
+        };
+
+        std::vector<unsigned char> data((size_t)N * N * N * 4);
+        for (int z = 0; z < N; ++z)
+        {
+            for (int y = 0; y < N; ++y)
+            {
+                for (int x = 0; x < N; ++x)
+                {
+                    float v = 0.0f, amp = 0.55f;
+                    int period = N / 2;
+                    for (int oct = 0; oct < 4; ++oct)
+                    {
+                        v += amp * vnoise(x, y, z, period, 17 + oct * 31);
+                        amp *= 0.5f;
+                        period /= 2;
+                        if (period < 1)
+                            period = 1;
+                    }
+                    v = std::min(1.0f, std::max(0.0f, v));
+                    const unsigned char c = (unsigned char)(v * 255.0f + 0.5f);
+                    size_t idx = ((size_t)z * N * N + (size_t)y * N + (size_t)x) * 4;
+                    data[idx + 0] = c;
+                    data[idx + 1] = c;
+                    data[idx + 2] = c;
+                    data[idx + 3] = c;
+                }
+            }
+        }
+        fogNoiseTex3D = driver->createTexture3D(
+            N, N, N, kTextureFormat::TEX_FORMAT_RGBA, data.data(),
+            kTextureWrap::REPEAT, kTextureFilter::LINEAR, kTextureFilter::LINEAR, false);
+        if (fogNoiseTex3D == 0)
+        {
+            // Backends without 3D textures: fall back to a 1x1x1 flat volume so
+            // fog still renders, just without density noise.
+            unsigned char flat[4] = {128, 128, 128, 128};
+            fogNoiseTex3D = driver->createTexture3D(
+                1, 1, 1, kTextureFormat::TEX_FORMAT_RGBA, flat,
+                kTextureWrap::REPEAT, kTextureFilter::LINEAR, kTextureFilter::LINEAR, false);
+        }
+    }
+
     void kRenderer::renderScreenPost()
     {
         screenPostActive = false;
         screenPostFinalFbo = 0;
         screenPostFinalTex = 0;
 
+        // The rendered camera can own a screen fade (kCamera::fadeIn/fadeOut).
+        // Combine it with the renderer-level fade used by the cinematic player:
+        // whichever is more opaque wins, so both systems can be used together.
+        const float cameraFadeAlpha =
+            screenPostCamera != nullptr ? screenPostCamera->getFadeAlpha() : 0.0f;
+        const bool cameraFadeActive = cameraFadeAlpha > 0.0001f;
+
         const bool postReady =
             driver != nullptr && enableScreenBuffer && fboTexDepth != 0 &&
             screenPostShader != nullptr &&
-            (screenPostSettings.anyEnabled() || screenFadeAlpha > 0.0001f) &&
+            (screenPostSettings.anyEnabled() || screenFadeAlpha > 0.0001f ||
+             cameraFadeActive) &&
             screenPostCamera != nullptr && fboWidth > 0 && fboHeight > 0;
 
         // TAA history is only meaningful while the temporal pipeline is running.
@@ -3133,6 +3621,14 @@ void main() {}
 
         if (!postReady)
             return;
+
+        float effectiveFadeAlpha = screenFadeAlpha;
+        kVec3 effectiveFadeColor = screenFadeColor;
+        if (cameraFadeActive && cameraFadeAlpha > effectiveFadeAlpha)
+        {
+            effectiveFadeAlpha = cameraFadeAlpha;
+            effectiveFadeColor = screenPostCamera->getFadeColor();
+        }
 
         screenPostTime += glm::clamp(lastRenderDeltaTime, 0.0f, 0.25f);
 
@@ -3646,13 +4142,92 @@ void main() {}
         screenPostShader->setValue("dofIntensity", screenPostSettings.dofIntensity);
         screenPostShader->setValue("dofSamples", std::max(1, std::min(screenPostSettings.dofSamples, 32)));
 
-        screenPostShader->setValue("enableFogScattering", screenPostSettings.fogScattering ? 1 : 0);
+        screenPostShader->setValue("enableFogScattering",
+                                   (screenPostSettings.fogScattering || screenPostSettings.fogVolumetric)
+                                       ? 1
+                                       : 0);
         screenPostShader->setValue("fogDensity", screenPostSettings.fogDensity);
         screenPostShader->setValue("fogStart", screenPostSettings.fogStart);
         screenPostShader->setValue("fogIntensity", screenPostSettings.fogIntensity);
         screenPostShader->setValue("fogAnisotropy", screenPostSettings.fogAnisotropy);
         screenPostShader->setValue("fogSunStrength", screenPostSettings.fogSunStrength);
         screenPostShader->setValue("fogColor", screenPostSettings.fogColor);
+
+        // Volumetric fog / light shafts. The 3D noise and local shadow array
+        // must always be bound to fixed high units, even when disabled, so the
+        // sampler3D / sampler2DArray defaults never collide with unit 0's
+        // sampler2D (which makes some drivers drop the whole post draw).
+        ensureFogNoiseTexture();
+        {
+            const bool vol = screenPostSettings.fogVolumetric && fogNoiseTex3D != 0;
+            screenPostShader->setValue("fogVolumetric", vol ? 1 : 0);
+            screenPostShader->setValue("fogSteps",
+                                       std::max(8, std::min(screenPostSettings.fogSteps, 128)));
+            screenPostShader->setValue("fogNoiseScale", screenPostSettings.fogNoiseScale);
+            screenPostShader->setValue("fogNoiseStrength", screenPostSettings.fogNoiseStrength);
+            screenPostShader->setValue("fogNoiseSpeed", screenPostSettings.fogNoiseSpeed);
+            screenPostShader->setValue("fogHeightFalloff", screenPostSettings.fogHeightFalloff);
+            screenPostShader->setValue("fogMaxDistance", screenPostSettings.fogMaxDistance);
+            screenPostShader->setValue("fogLightStrength", screenPostSettings.fogLightStrength);
+
+            driver->bindTexture3D(14, fogNoiseTex3D);
+            screenPostShader->setValue("fogNoiseTexture", 14);
+            driver->bindTexture2DArray(13, localShadowTexArray);
+            screenPostShader->setValue("localShadowMapArray", 13);
+            screenPostShader->setValue("spotShadowMatrix", spotShadowMatrix);
+            screenPostShader->setValue("pointShadowFar", pointShadowFar);
+            screenPostShader->setValue("localShadowResolution",
+                                       (float)kLocalShadowResolution);
+
+            kLight *spotLight = nullptr;
+            kLight *pointLight = nullptr;
+            if (screenPostScene != nullptr)
+            {
+                for (kLight *lt : screenPostScene->getLights())
+                {
+                    if (lt == nullptr || !lt->getActive() || !lt->getCastShadows())
+                        continue;
+                    if (lt->getLightType() == kLightType::LIGHT_TYPE_SPOT && spotLight == nullptr)
+                        spotLight = lt;
+                    else if (lt->getLightType() == kLightType::LIGHT_TYPE_POINT && pointLight == nullptr)
+                        pointLight = lt;
+                }
+            }
+            const bool haveLocalShadow = localShadowTexArray != 0;
+            screenPostShader->setValue("fogSpotEnabled", (vol && spotLight) ? 1 : 0);
+            screenPostShader->setValue("fogSpotShadow",
+                                       (vol && spotLight && haveLocalShadow &&
+                                        spotShadowLightIndex >= 0) ? 1 : 0);
+            if (spotLight)
+            {
+                screenPostShader->setValue("fogSpotPosition", spotLight->getGlobalPosition());
+                screenPostShader->setValue(
+                    "fogSpotDirection",
+                    glm::normalize(spotLight->getGlobalRotation() * kVec3(0.0f, -1.0f, 0.0f)));
+                screenPostShader->setValue("fogSpotDiffuse", spotLight->getDiffuseColor());
+                screenPostShader->setValue("fogSpotPower", spotLight->getPower());
+                screenPostShader->setValue("fogSpotConstant", spotLight->getConstant());
+                screenPostShader->setValue("fogSpotLinear", spotLight->getLinear());
+                screenPostShader->setValue("fogSpotQuadratic", spotLight->getQuadratic());
+                screenPostShader->setValue("fogSpotCutOff", spotLight->getCutOff());
+                screenPostShader->setValue("fogSpotOuterCutOff", spotLight->getOuterCutOff());
+                screenPostShader->setValue("fogSpotDistance", spotLight->getDistance());
+            }
+            screenPostShader->setValue("fogPointEnabled", (vol && pointLight) ? 1 : 0);
+            screenPostShader->setValue("fogPointShadow",
+                                       (vol && pointLight && haveLocalShadow &&
+                                        pointShadowLightIndex >= 0) ? 1 : 0);
+            if (pointLight)
+            {
+                screenPostShader->setValue("fogPointPosition", pointLight->getGlobalPosition());
+                screenPostShader->setValue("fogPointDiffuse", pointLight->getDiffuseColor());
+                screenPostShader->setValue("fogPointPower", pointLight->getPower());
+                screenPostShader->setValue("fogPointConstant", pointLight->getConstant());
+                screenPostShader->setValue("fogPointLinear", pointLight->getLinear());
+                screenPostShader->setValue("fogPointQuadratic", pointLight->getQuadratic());
+                screenPostShader->setValue("fogPointDistance", pointLight->getDistance());
+            }
+        }
 
         screenPostShader->setValue("enableRefraction", screenPostSettings.refraction ? 1 : 0);
         screenPostShader->setValue("refractionStrength", screenPostSettings.refractionStrength);
@@ -3734,8 +4309,8 @@ void main() {}
                                    giOpenClDone ? 0 : screenPostSettings.ssgiBlur);
         screenPostShader->setValue("ssrBlur",
                                    ssrOpenClDone ? 0 : screenPostSettings.ssrBlur);
-        screenPostShader->setValue("fadeAlpha", screenFadeAlpha);
-        screenPostShader->setValue("fadeColor", screenFadeColor);
+        screenPostShader->setValue("fadeAlpha", effectiveFadeAlpha);
+        screenPostShader->setValue("fadeColor", effectiveFadeColor);
 
         driver->drawIndexed(quadVao, 6);
 
@@ -4221,10 +4796,10 @@ void main()
     // -------------------------------------------------------------------------
 
     // Resolves the PBR metallic/roughness reflectivity inputs for a material the
-    // same way the lit shaders do (scalar params, metallic/roughness colour
-    // fallbacks, or the metallicRoughnessMap). Returns false for materials with
-    // no reflection settings (unlit, terrain, particles, gizmos, ...), which
-    // must not receive screen-space reflections.
+    // same way the lit shaders do (the packed metalRoughAOMap, else the scalar
+    // metallic/roughness params, else the legacy colour swatches). Returns false
+    // for materials with no reflection settings (unlit, terrain, particles,
+    // gizmos, ...), which must not receive screen-space reflections.
     static bool ssrMaterialParams(kMaterial *mat, float &metallic, float &roughness,
                                   kTexture *&mrTexture, kVec2 &tiling)
     {
@@ -4267,12 +4842,16 @@ void main()
             roughness = pRoughness->value.x;
 
         mrTexture = nullptr;
-        const kMaterialParam *pMR = findParam("metallicRoughnessMap");
+        const kMaterialParam *pMR = findParam("metalRoughAOMap");
         if (pMR && pMR->type == kMaterialParamType::SAMPLER2D && pMR->texture != nullptr)
             mrTexture = pMR->texture;
 
         if (mrTexture == nullptr)
         {
+            // Without the packed map the scalar factors are authoritative (the
+            // same rule as mesh_pbr.glsl). Only fall back to the legacy colour
+            // swatches when the scalar was never stored — a material saved with
+            // the default white Metallic Color must not read as fully metallic.
             auto colorLuma = [](const kMaterialParam *p, float &out) -> bool
             {
                 if (p == nullptr || p->type != kMaterialParamType::VEC3)
@@ -4281,8 +4860,10 @@ void main()
                       0.0722f * p->value.z;
                 return true;
             };
-            colorLuma(pMetallicColor, metallic);
-            colorLuma(pRoughnessColor, roughness);
+            if (pMetallic == nullptr || pMetallic->type != kMaterialParamType::FLOAT)
+                colorLuma(pMetallicColor, metallic);
+            if (!hasRoughnessScalar)
+                colorLuma(pRoughnessColor, roughness);
         }
 
         if (!hasRoughnessScalar)
@@ -5064,18 +5645,29 @@ void main() {
                 float L = light->getLinear();
                 float Q = light->getQuadratic();
                 float C = light->getConstant();
-                float P = light->getPower();
                 float radius = 3.0f;
-                if (Q > 0.0001f)
+                // Size the gizmo from the falloff curve only: the distance where
+                // the attenuation has dropped to 5% of its value at the lamp
+                // (C + L*r + Q*r^2 = 20*C). Power is a brightness multiplier,
+                // so editing it must not resize the light's reach indicator.
+                if (C > 0.0001f)
                 {
-                    // Find d where P/(C+L*d+Q*d²) = 5% (reasonable visual range)
-                    float target = P / 0.05f - C;
-                    float disc = L * L + 4.0f * Q * target;
-                    if (disc > 0.0f)
+                    const float target = 19.0f * C;
+                    if (Q > 0.0001f)
                     {
-                        float r = (-L + sqrtf(disc)) / (2.0f * Q);
-                        if (r > 0.0f)
-                            radius = r;
+                        const float disc = L * L + 4.0f * Q * target;
+                        if (disc > 0.0f)
+                        {
+                            const float r = (-L + sqrtf(disc)) / (2.0f * Q);
+                            if (r > 0.0f)
+                                radius = r;
+                        }
+                    }
+                    else if (L > 0.0001f)
+                    {
+                        // Purely linear falloff (or constant + linear): the old
+                        // quadratic-only branch left the gizmo stuck at 3 units.
+                        radius = target / L;
                     }
                 }
                 appendCircle(verts, pos, kVec3(1, 0, 0), kVec3(0, 1, 0), radius);
@@ -5087,7 +5679,12 @@ void main() {
                 color = kVec3(1.0f, 0.6f, 0.0f); // orange
                 float innerAngle = glm::acos(glm::clamp(light->getCutOff(), -1.0f, 1.0f));
                 float outerAngle = glm::acos(glm::clamp(light->getOuterCutOff(), -1.0f, 1.0f));
-                float coneLen = 5.0f;
+                // The authored spotlight distance is its maximum reach; draw the
+                // gizmo cone to that length so editing Distance visibly changes
+                // the cone. 0 means "unlimited": keep a compact schematic cone.
+                float coneLen = light->getDistance();
+                if (coneLen <= 0.0f)
+                    coneLen = 5.0f;
                 float innerR = tanf(innerAngle) * coneLen;
                 float outerR = tanf(outerAngle) * coneLen;
 
@@ -5153,7 +5750,10 @@ void main() {
             float fovRad = glm::radians(cam->getFOV());
             float aspect = cam->getAspectRatio();
             float nearD = cam->getNearClip();
-            float farD = glm::min(cam->getFarClip(), 50.0f);
+            // Use the camera's authored far clip so the far-plane wireframe
+            // follows edits to Far Clip (it used to be capped at 50 units,
+            // which made the debug line stop responding above 50).
+            float farD = cam->getFarClip();
 
             float nearH = tanf(fovRad * 0.5f) * nearD;
             float nearW = nearH * aspect;
@@ -6115,6 +6715,75 @@ void main() {
         driver->setDepthWrite(true);
         driver->setCullFace(true);
         driver->setBlend(false);
+    }
+
+    void kRenderer::ensureWorldUiQuad()
+    {
+        if (worldUiVao != 0 && worldUiVbo != 0)
+            return;
+        if (driver == nullptr)
+            return;
+        static const float verts[12] = {
+            -0.5f, -0.5f, 0.0f,
+             0.5f, -0.5f, 0.0f,
+            -0.5f,  0.5f, 0.0f,
+             0.5f,  0.5f, 0.0f,
+        };
+        worldUiVao = driver->createVertexArray();
+        worldUiVbo = driver->createBuffer();
+        driver->bindVertexArray(worldUiVao);
+        driver->uploadVertexBuffer(worldUiVbo, verts, sizeof(verts));
+        driver->setVertexAttribFloat(0, 3, 3 * sizeof(float), 0);
+        driver->unbindVertexArray();
+    }
+
+    bool kRenderer::beginWorldUiPass()
+    {
+        if (driver == nullptr || fbo == 0 || !enableScreenBuffer || fboWidth <= 0 || fboHeight <= 0)
+            return false;
+        driver->bindFramebuffer(fbo);
+        driver->setViewport(0, 0, fboWidth, fboHeight);
+        driver->setDepthTest(true);
+        driver->setDepthWrite(false);
+        driver->setBlend(true);
+        driver->setBlendFunc(kBlendFactor::ONE, kBlendFactor::ONE_MINUS_SRC_ALPHA);
+        driver->setCullFace(false);
+        return true;
+    }
+
+    void kRenderer::endWorldUiPass()
+    {
+        if (driver == nullptr)
+            return;
+        driver->setDepthWrite(true);
+        driver->setBlend(false);
+        driver->setCullFace(true);
+        driver->unbindFramebuffer();
+    }
+
+    void kRenderer::renderWorldUiQuad(kShader *quadShader, const kMat4 &modelMatrix,
+                                      uint32_t textureId, int textureW, int textureH,
+                                      kCamera *camera)
+    {
+        if (quadShader == nullptr || textureId == 0 || camera == nullptr || driver == nullptr)
+            return;
+        ensureWorldUiQuad();
+        if (worldUiVao == 0 || worldUiVbo == 0)
+            return;
+
+        quadShader->use();
+        quadShader->setValue("viewProjection",
+                             camera->getProjectionMatrix() * camera->getViewMatrix());
+        quadShader->setValue("modelMatrix", modelMatrix);
+        driver->bindTexture2D(0, textureId);
+        quadShader->setValue("albedoMap", 0);
+        quadShader->setValue("albedoSize", kVec2((float)std::max(textureW, 1),
+                                                 (float)std::max(textureH, 1)));
+        driver->bindVertexArray(worldUiVao);
+        driver->drawArrays(worldUiVao, kPrimitiveType::TRIANGLE_STRIP, 4);
+        driver->unbindVertexArray();
+        driver->unbindTexture2D(0);
+        quadShader->unuse();
     }
 
     void kRenderer::renderParticles(kWorld *world)

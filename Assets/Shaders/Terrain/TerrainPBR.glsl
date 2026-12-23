@@ -86,6 +86,7 @@ struct SpotLight
     vec3  direction;
     float cutOff;
     float outerCutOff;
+    float distance;
     float constant;
     float linear;
     float quadratic;
@@ -494,7 +495,13 @@ void main()
         float eps   = spotLights[i].cutOff - spotLights[i].outerCutOff;
         float intens = clamp((theta - spotLights[i].outerCutOff) / eps, 0.0, 1.0);
         float dist   = length(spotLights[i].position - v_worldPos);
-        float att    = 1.0 / (spotLights[i].constant + spotLights[i].linear * dist +
+        float rangeAtt = 1.0;
+        if (spotLights[i].distance > 0.0)
+        {
+            float x = clamp(1.0 - dist / spotLights[i].distance, 0.0, 1.0);
+            rangeAtt = x * x;
+        }
+        float att    = rangeAtt / (spotLights[i].constant + spotLights[i].linear * dist +
                               spotLights[i].quadratic * dist * dist);
         Lo += calcPBR(albedo, metallic, roughness, F0, N, v, l,
                       spotLights[i].diffuse * att * intens);

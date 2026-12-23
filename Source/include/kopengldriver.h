@@ -44,6 +44,7 @@ namespace kemena
     public:
         kOpenGLDriver() = default;
         ~kOpenGLDriver() override;
+        int getMaxTextureUnits() override;
 
         // --- Lifecycle -------------------------------------------------------
 
@@ -334,6 +335,12 @@ namespace kemena
         uint32_t createTextureCube(int width, int height,
                                    const void *faceData[6],
                                    bool generateMips = true) override;
+        uint32_t createTexture3D(int width, int height, int depth,
+                                 kTextureFormat format, const void *data,
+                                 kTextureWrap wrap = kTextureWrap::CLAMP_TO_EDGE,
+                                 kTextureFilter minFilter = kTextureFilter::LINEAR,
+                                 kTextureFilter magFilter = kTextureFilter::LINEAR,
+                                 bool generateMips = false) override;
         void uploadTexture2D(uint32_t id, int level, int width, int height,
                              kTextureFormat format, const void *data) override;
         void uploadTexture2DSub(uint32_t id, int level, int x, int y,
@@ -358,6 +365,9 @@ namespace kemena
         /** @brief Binds a cubemap texture to a texture unit. @param unit Texture unit index. @param id GL texture id. */
         void bindTextureCube(int unit, uint32_t id) override;
 
+        /** @brief Binds a 3D texture to a texture unit. @param unit Texture unit index. @param id GL texture id. */
+        void bindTexture3D(int unit, uint32_t id) override;
+
         /** @brief Unbinds the 2D texture on a unit. @param unit Texture unit index. */
         void unbindTexture2D(int unit) override;
 
@@ -366,6 +376,9 @@ namespace kemena
 
         /** @brief Unbinds the cubemap texture on a unit. @param unit Texture unit index. */
         void unbindTextureCube(int unit) override;
+
+        /** @brief Unbinds the 3D texture on a unit. @param unit Texture unit index. */
+        void unbindTexture3D(int unit) override;
 
         /** @brief Generates the full mipmap chain for a 2D texture. @param id GL texture id. */
         void generateMipmaps2D(uint32_t id) override;

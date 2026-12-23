@@ -55,6 +55,32 @@ namespace kemena
         /** @brief Resumes a paused sound. Equivalent to play() if already stopped. */
         void resume();
 
+        // --- Fades -----------------------------------------------------------
+
+        /**
+         * @brief Starts playback while fading in from silence.
+         *
+         * The sound begins at zero gain and ramps up to @p targetVolume over
+         * @p durationSeconds.  A duration of 0 starts playback immediately at
+         * @p targetVolume.
+         *
+         * @param durationSeconds Fade-in length in seconds.
+         * @param targetVolume    Base volume reached at the end of the fade (default 1.0).
+         */
+        void fadeIn(float durationSeconds, float targetVolume = 1.0f);
+
+        /**
+         * @brief Fades the sound out to silence over @p durationSeconds.
+         *
+         * Uses the current fade gain as the starting point, so calling fadeOut()
+         * during a fade-in continues smoothly from where it is.
+         *
+         * @param durationSeconds Fade-out length in seconds.
+         * @param stopWhenDone    When true (default) the sound stops at the end of
+         *                        the fade; when false it stays playing silently.
+         */
+        void fadeOut(float durationSeconds, bool stopWhenDone = true);
+
         // --- Properties ------------------------------------------------------
 
         /**
@@ -117,6 +143,9 @@ namespace kemena
          */
         void setRolloff(float rolloff);
 
+        /** @brief Returns the base (non-fader) playback volume. */
+        float getVolume() const;
+
         // --- State queries ---------------------------------------------------
 
         /** @brief Returns true if the sound is currently playing. */
@@ -127,6 +156,15 @@ namespace kemena
 
         /** @brief Returns true if the looping flag is set. */
         bool isLooping() const;
+
+        /** @brief Returns true while a fade-in or fade-out is in progress. */
+        bool isFading() const;
+
+        /** @brief Returns the current fade gain multiplier (0..1). */
+        float getFadeVolume() const;
+
+        /** @brief Returns true once a non-looping clip has reached its end. */
+        bool isAtEnd() const;
 
         // --- Internal init (called by kAudioManager) -------------------------
 

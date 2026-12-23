@@ -62,7 +62,7 @@ struct Material { vec3 diffuse; vec3 ambient; vec3 specular; float shininess; fl
 uniform Material material;
 struct SunLight { float power; vec3 direction; vec3 diffuse; vec3 specular; };
 struct PointLight { float power; vec3 position; float constant; float linear; float quadratic; vec3 diffuse; vec3 specular; };
-struct SpotLight { float power; vec3 position; vec3 direction; float cutOff; float outerCutOff; float constant; float linear; float quadratic; vec3 diffuse; vec3 specular; };
+struct SpotLight { float power; vec3 position; vec3 direction; float cutOff; float outerCutOff; float distance; float constant; float linear; float quadratic; vec3 diffuse; vec3 specular; };
 uniform int sunLightNum; uniform SunLight sunLights[32];
 uniform int pointLightNum; uniform PointLight pointLights[32];
 uniform int spotLightNum; uniform SpotLight spotLights[32];
@@ -171,7 +171,7 @@ void main() {
     float shadow = csmShadow(v_worldPos, N, sunLightNum > 0 ? sunLights[0].direction : vec3(0.0,-1.0,0.0));
     for(int i=0;i<sunLightNum;i++){vec3 l=normalize(-sunLights[i].direction);Lo+=calcPBR(albedo,material.metallic,material.roughness,F0,N,v,l,sunLights[i].diffuse*sunLights[i].power)*(1.0-shadow);}
     for(int i=0;i<pointLightNum;i++){vec3 l=normalize(pointLights[i].position-v_worldPos);float d=length(pointLights[i].position-v_worldPos);Lo+=calcPBR(albedo,material.metallic,material.roughness,F0,N,v,l,pointLights[i].diffuse/(pointLights[i].constant+pointLights[i].linear*d+pointLights[i].quadratic*d*d));}
-    for(int i=0;i<spotLightNum;i++){vec3 l=normalize(spotLights[i].position-v_worldPos);float theta=dot(l,normalize(-spotLights[i].direction));float eps=spotLights[i].cutOff-spotLights[i].outerCutOff;float intens=clamp((theta-spotLights[i].outerCutOff)/eps,0.0,1.0);float d=length(spotLights[i].position-v_worldPos);Lo+=calcPBR(albedo,material.metallic,material.roughness,F0,N,v,l,spotLights[i].diffuse*intens/(spotLights[i].constant+spotLights[i].linear*d+spotLights[i].quadratic*d*d));}
+    for(int i=0;i<spotLightNum;i++){vec3 l=normalize(spotLights[i].position-v_worldPos);float theta=dot(l,normalize(-spotLights[i].direction));float eps=spotLights[i].cutOff-spotLights[i].outerCutOff;float intens=clamp((theta-spotLights[i].outerCutOff)/eps,0.0,1.0);float d=length(spotLights[i].position-v_worldPos);float rangeAtt=1.0;if(spotLights[i].distance>0.0){float x=clamp(1.0-d/spotLights[i].distance,0.0,1.0);rangeAtt=x*x;}Lo+=calcPBR(albedo,material.metallic,material.roughness,F0,N,v,l,spotLights[i].diffuse*intens*rangeAtt/(spotLights[i].constant+spotLights[i].linear*d+spotLights[i].quadratic*d*d));}
     vec3 ambient = sceneAmbient * albedo;
     if(skyboxAmbientEnabled){
         // Split-sum IBL so metallic/roughness/normal shape the sky ambient.

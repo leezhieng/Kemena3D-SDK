@@ -923,6 +923,7 @@ kString kShaderCompiler::fragmentPreamble(const kShaderGraph& g, const kShaderNo
              "    vec3  direction;\n"
              "    float cutOff;\n"
              "    float outerCutOff;\n"
+             "    float distance;\n"
              "    float constant;\n"
              "    float linear;\n"
              "    float quadratic;\n"
@@ -1062,7 +1063,13 @@ vec3 calcSpotLight(SpotLight light, vec3 norm, vec3 fragPos, vec3 vdir, vec3 alb
     float eps    = light.cutOff - light.outerCutOff;
     float intens = clamp((theta - light.outerCutOff) / eps, 0.0, 1.0);
     float dist   = length(light.position - fragPos);
-    float att    = 1.0 / (light.constant + light.linear * dist + light.quadratic * dist * dist);
+    float rangeAtt = 1.0;
+    if (light.distance > 0.0)
+    {
+        float x = clamp(1.0 - dist / light.distance, 0.0, 1.0);
+        rangeAtt = x * x;
+    }
+    float att    = rangeAtt / (light.constant + light.linear * dist + light.quadratic * dist * dist);
     return (light.diffuse * albedo * diff + light.specular * specCol * spec) * light.power * intens * att;
 }
 
@@ -1227,6 +1234,11 @@ kShaderCompileResult kShaderCompiler::compile(const kShaderGraph& graph)
     {
         if (s.find("albedoMap")            != kString::npos) result.usesAlbedoMap = true;
         if (s.find("normalMap")            != kString::npos) result.usesNormalMap = true;
+        if (s.find("metalRoughAOMap")      != kString::npos)
+        {
+            result.usesMetallicRoughnessMap = true;
+            result.usesAoMap = true;
+        }
         if (s.find("metallicRoughnessMap") != kString::npos) result.usesMetallicRoughnessMap = true;
         if (s.find("aoMap")                != kString::npos) result.usesAoMap = true;
         if (s.find("emissiveMap")          != kString::npos) result.usesEmissiveMap = true;
@@ -1360,7 +1372,13 @@ kShaderCompileResult kShaderCompiler::compile(const kShaderGraph& graph)
         float eps    = spotLights[i].cutOff - spotLights[i].outerCutOff;
         float intens = clamp((theta - spotLights[i].outerCutOff) / eps, 0.0, 1.0);
         float dist   = length(spotLights[i].position - v_worldPos);
-        float att    = spotLights[i].power * intens /
+        float rangeAtt = 1.0;
+        if (spotLights[i].distance > 0.0)
+        {
+            float x = clamp(1.0 - dist / spotLights[i].distance, 0.0, 1.0);
+            rangeAtt = x * x;
+        }
+        float att    = spotLights[i].power * intens * rangeAtt /
                        (spotLights[i].constant + spotLights[i].linear * dist + spotLights[i].quadratic * dist * dist);
         result += calcPBR(_albedo, _metallic, _roughness, F0, norm, v, l, spotLights[i].diffuse * att);
     }

@@ -189,6 +189,48 @@ namespace kemena
         return audio;
     }
 
+    kAudio *kAudioManager::crossFade(kAudio *from, const kString &targetFile, float durationSeconds)
+    {
+        if (!m_impl->initialized)
+            return nullptr;
+
+        kAudio *next = loadAudio(targetFile);
+        if (!next)
+            return nullptr;
+
+        const float dur = std::max(0.0f, durationSeconds);
+        if (from && from != next)
+        {
+            if (dur > 0.0f)
+                from->fadeOut(dur, /*stopWhenDone*/ true);
+            else
+                from->stop();
+        }
+
+        // The new clip starts from zero gain so the transition is seamless; its
+        // base volume stays at 1.0 unless the caller changes it afterwards.
+        next->setVolume(1.0f);
+        if (dur > 0.0f)
+            next->fadeIn(dur, 1.0f);
+        else
+            next->play();
+
+        return next;
+    }
+
+    void kAudioManager::stopAllWithFade(float durationSeconds)
+    {
+        for (kAudio *audio : m_impl->sounds)
+        {
+            if (!audio)
+                continue;
+            if (durationSeconds > 0.0f)
+                audio->fadeOut(durationSeconds, /*stopWhenDone*/ true);
+            else
+                audio->stop();
+        }
+    }
+
     void kAudioManager::unloadAudio(kAudio *audio)
     {
         if (!audio)

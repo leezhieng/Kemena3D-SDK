@@ -35,6 +35,7 @@ namespace kemena
     class kScene;
     class kPhysicsManager;
     class kInputManager;
+    class kAudioManager;
 
     /**
      * @brief Root container for the entire simulation environment.
@@ -160,6 +161,23 @@ namespace kemena
         kInputManager *getInputManager();
 
         /**
+         * @brief Assigns a borrowed audio manager used by particles, scripts
+         *        and the cinematic player.
+         *
+         * The editor hands its game audio manager to the world during Play so
+         * everything shares one audio device.  The pointer is not owned.
+         *
+         * @param manager Audio manager instance, or nullptr to detach.
+         */
+        void setAudioManager(kAudioManager *manager);
+
+        /**
+         * @brief Returns this world's audio manager, creating a private one on
+         *        first use when no borrowed manager was assigned.
+         */
+        kAudioManager *getAudioManager();
+
+        /**
          * @brief Removes a camera from this world's camera list.
          * @param camera Camera to remove.
          */
@@ -222,6 +240,18 @@ namespace kemena
          * @param deltaTime Seconds since the last frame.
          */
         void updateScripts(float deltaTime);
+
+        /**
+         * @brief Advances per-camera presentation effects (fade / shake).
+         *
+         * Calls kCamera::update() on every camera registered in the world so
+         * fadeIn()/fadeOut()/shake() transitions advance for the rendered
+         * camera. updateScripts() calls this automatically; call it directly
+         * from a custom game loop that does not dispatch scripts.
+         *
+         * @param deltaTime Seconds since the last frame.
+         */
+        void updateCameraEffects(float deltaTime);
 
         /**
          * @brief Dispatches FixedUpdate() to all running scripts.
@@ -333,6 +363,8 @@ namespace kemena
 
         kAssetManager *assetManager = nullptr; ///< Asset loader reference.
         kInputManager *inputManager = nullptr; ///< Named input manager (borrowed, not owned).
+        kAudioManager *audioManager  = nullptr; ///< Audio manager used by particles/scripts/cinematics.
+        bool           ownsAudioManager = false; ///< True when audioManager was created by this world.
 
         std::vector<kScene *>  scenes;  ///< Registered scenes.
         std::vector<kCamera *> cameras; ///< Registered cameras.

@@ -187,7 +187,8 @@ namespace kemena
     {
         TEX_TYPE_2D,       ///< Standard 2-dimensional texture.
         TEX_TYPE_CUBE,     ///< Cube-map texture (six faces).
-        TEX_TYPE_2D_ARRAY  ///< Layered 2D texture (sampler2DArray); terrain layer arrays.
+        TEX_TYPE_2D_ARRAY, ///< Layered 2D texture (sampler2DArray); terrain layer arrays.
+        TEX_TYPE_3D        ///< 3-dimensional volume texture (sampler3D); MRI / fog volumes.
     };
 
     /**

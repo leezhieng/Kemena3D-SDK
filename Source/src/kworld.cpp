@@ -1,11 +1,13 @@
 #include "kworld.h"
 #include "kscriptbindings.h"
 #include "kphysicsmanager.h"
+#include "kaudiomanager.h"
 #include "kmesh.h"
 #include "klight.h"
 #include "kcamera.h"
 #include "kfilesystem.h"
 #include "kdecal.h"
+#include "kcursor.h"
 
 #include <algorithm>
 #include <fstream>
@@ -29,6 +31,21 @@ namespace kemena
 
     kWorld::~kWorld()
     {
+        // Tear down particles first: their audio clips are unloaded through the
+        // audio manager, which may be owned by this world.
+        if (particleManager)
+        {
+            delete particleManager;
+            particleManager = nullptr;
+        }
+        if (ownsAudioManager && audioManager)
+        {
+            audioManager->shutdown();
+            delete audioManager;
+        }
+        audioManager = nullptr;
+        ownsAudioManager = false;
+
         if (scriptManager)
         {
             scriptManager->destroy();
@@ -138,6 +155,44 @@ namespace kemena
     kInputManager *kWorld::getInputManager()
     {
         return inputManager;
+    }
+
+    void kWorld::setAudioManager(kAudioManager *manager)
+    {
+        if (audioManager == manager)
+        {
+            if (particleManager)
+                particleManager->setAudioManager(manager);
+            return;
+        }
+        // Detach the particle manager before tearing down an owned manager so
+        // it never keeps pointers to unloaded clips.
+        if (particleManager)
+            particleManager->setAudioManager(manager);
+        if (ownsAudioManager && audioManager)
+        {
+            audioManager->shutdown();
+            delete audioManager;
+        }
+        audioManager = manager;
+        ownsAudioManager = false;
+    }
+
+    kAudioManager *kWorld::getAudioManager()
+    {
+        if (!audioManager)
+        {
+            kAudioManager *manager = new kAudioManager();
+            if (!manager->init())
+            {
+                printf("kWorld::getAudioManager: audio manager init failed.\n");
+                delete manager;
+                return nullptr;
+            }
+            audioManager = manager;
+            ownsAudioManager = true;
+        }
+        return audioManager;
     }
 
     void kWorld::removeCamera(kCamera *camera)
@@ -309,6 +364,15 @@ namespace kemena
         // Cinematic playback poses scene objects of the world that is running.
         setActiveScriptWorld(this);
 
+        // Make an audio manager available to scripts and the cinematic player.
+        // The editor assigns its game audio manager before this call; a
+        // standalone runtime gets a private one on demand.
+        if (!scriptManager->getAudioManager())
+        {
+            if (kAudioManager *am = getAudioManager())
+                scriptManager->setAudioManager(am);
+        }
+
         std::vector<kObject *> objects = collectAllObjects();
 
         // UUID -> object map used to resolve handle-type variable bindings.
@@ -427,6 +491,8 @@ namespace kemena
         // End any cinematic the scripts started so it does not leak into the
         // next play session through the process-wide player.
         resetCinematicPlayback();
+        // Give the OS cursor back to the editor / shell when gameplay stops.
+        kCursor::reset();
         scriptsRunning = false;
     }
 
@@ -480,6 +546,19 @@ namespace kemena
         // Advance the active cinematic after the scripts ran, so a cinematic
         // started this frame has its first pose applied before rendering.
         updateCinematicPlayback(deltaTime);
+
+        // Advance camera-owned presentation effects (fade / shake). Ticked with
+        // simulation time so they pause and resume with the game.
+        updateCameraEffects(deltaTime);
+    }
+
+    void kWorld::updateCameraEffects(float deltaTime)
+    {
+        for (kCamera *cam : cameras)
+        {
+            if (cam != nullptr)
+                cam->update(deltaTime);
+        }
     }
 
     void kWorld::fixedUpdateScripts(float fixedDeltaTime)
@@ -815,15 +894,24 @@ namespace kemena
             }
         }
 
+        // Particle emitters may carry a sound effect; route it through this
+        // world's (or the assigned game) audio manager.
+        pm->setAudioManager(getAudioManager());
+
         // Register every particle descriptor from every object in every scene.
+        // An inactive object's emitter is still registered (so re-activating the
+        // object at runtime starts it) but begins with emission disabled: it
+        // spawns nothing until the object is active again.
         for (kObject *obj : collectAllObjects())
         {
             refreshParticleObjectTransforms(obj);
+            const bool objectActive = obj->getActive();
             for (kParticle &pdesc : obj->getParticles())
             {
                 if (!pdesc.isActive)
                     continue;
-                pm->addEmitter(pdesc, obj->getGlobalPosition(), obj->getGlobalRotation(), obj->getGlobalScale());
+                pm->addEmitter(pdesc, obj->getGlobalPosition(), obj->getGlobalRotation(),
+                               obj->getGlobalScale(), objectActive);
             }
         }
 
@@ -836,13 +924,17 @@ namespace kemena
             return;
 
         // Update emitter transforms from their owning objects before stepping.
+        // The object's Active flag drives emission: an inactive object stops
+        // spawning new particles while the live ones finish their lifetime.
         for (kObject *obj : collectAllObjects())
         {
             refreshParticleObjectTransforms(obj);
+            const bool objectActive = obj->getActive();
             for (kParticle &pdesc : obj->getParticles())
             {
                 particleManager->setEmitterTransform(pdesc.uuid, obj->getGlobalPosition(),
                                                      obj->getGlobalRotation(), obj->getGlobalScale());
+                particleManager->setEmitterEmitting(pdesc.uuid, objectActive && pdesc.isActive);
             }
         }
 
@@ -958,6 +1050,7 @@ namespace kemena
             light->setDirection(dir);
             light->setCutOff(obj.value("cut_off", glm::cos(glm::radians(15.0f))));
             light->setOuterCutOff(obj.value("outer_cut_off", glm::cos(glm::radians(20.0f))));
+            light->setDistance(obj.value("distance", 0.0f));
             result = light;
         }
         else if (type == "camera")
@@ -1311,6 +1404,10 @@ namespace kemena
                 as.attenuationModel = aj.value("attenuation_model", 2);
                 as.minDistance  = aj.value("min_distance", 1.0f);
                 as.maxDistance  = aj.value("max_distance", 100.0f);
+                as.fadeIn       = aj.value("fade_in", 0.0f);
+                as.fadeOut      = aj.value("fade_out", 0.0f);
+                as.crossFadeTarget = aj.value("cross_fade_target", std::string(""));
+                as.crossFadeDuration = aj.value("cross_fade_duration", 0.0f);
                 result->addAudioSource(as);
             }
         }

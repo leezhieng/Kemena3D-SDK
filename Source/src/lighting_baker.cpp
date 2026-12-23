@@ -799,6 +799,7 @@ namespace
         kVec3 direction = kVec3(0.0f, -1.0f, 0.0f);
         float cutOff = -2.0f;
         float outerCutOff = -2.0f;
+        float distance = 0.0f;
         float constant = 1.0f;
         float linear = 0.0f;
         float quadratic = 0.0f;
@@ -924,6 +925,7 @@ namespace
             ol.direction = l.direction;
             ol.cutOff = l.cutOff;
             ol.outerCutOff = l.outerCutOff;
+            ol.distance = l.distance;
             ol.constant = l.constant;
             ol.linear = l.linear;
             ol.quadratic = l.quadratic;
@@ -1017,6 +1019,11 @@ namespace
                                            ? std::clamp((theta - light.outerCutOff) / eps, 0.0f, 1.0f)
                                            : ((theta >= light.cutOff) ? 1.0f : 0.0f);
                     att *= spot;
+                    if (light.distance > 0.0f)
+                    {
+                        const float x = std::clamp(1.0f - dist / light.distance, 0.0f, 1.0f);
+                        att *= x * x;
+                    }
                 }
                 radiancePower = att;
                 maxDistance = dist - 0.01f;
@@ -1082,6 +1089,11 @@ namespace
                                            ? std::clamp((theta - light.outerCutOff) / eps, 0.0f, 1.0f)
                                            : ((theta >= light.cutOff) ? 1.0f : 0.0f);
                     att *= spot;
+                    if (light.distance > 0.0f)
+                    {
+                        const float x = std::clamp(1.0f - dist / light.distance, 0.0f, 1.0f);
+                        att *= x * x;
+                    }
                 }
                 radiancePower = att;
                 maxDistance = dist - 0.01f;
@@ -3176,6 +3188,7 @@ namespace
                                                   kVec3(0.0f, -1.0f, 0.0f));
                     bl.cutOff = light->getCutOff();
                     bl.outerCutOff = light->getOuterCutOff();
+                    bl.distance = light->getDistance();
                     bl.constant = light->getConstant();
                     bl.linear = light->getLinear();
                     bl.quadratic = light->getQuadratic();

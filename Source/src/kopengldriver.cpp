@@ -6,6 +6,13 @@ namespace kemena
 {
     kDriver *kDriver::s_current = nullptr;
 
+    int kOpenGLDriver::getMaxTextureUnits()
+    {
+        GLint units = 16;
+        glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &units);
+        return (int)units;
+    }
+
     kOpenGLDriver::~kOpenGLDriver()
     {
         destroy();
@@ -642,6 +649,18 @@ namespace kemena
         glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
     }
 
+    void kOpenGLDriver::bindTexture3D(int unit, uint32_t id)
+    {
+        glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(unit));
+        glBindTexture(GL_TEXTURE_3D, static_cast<GLuint>(id));
+    }
+
+    void kOpenGLDriver::unbindTexture3D(int unit)
+    {
+        glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(unit));
+        glBindTexture(GL_TEXTURE_3D, 0);
+    }
+
     void kOpenGLDriver::generateMipmaps2D(uint32_t id)
     {
         glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(id));
@@ -873,6 +892,36 @@ namespace kemena
             glGenerateMipmap(GL_TEXTURE_CUBE_MAP);
 
         glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+        return static_cast<uint32_t>(id);
+    }
+
+    uint32_t kOpenGLDriver::createTexture3D(int width, int height, int depth,
+                                             kTextureFormat format, const void *data,
+                                             kTextureWrap wrap,
+                                             kTextureFilter minFilter,
+                                             kTextureFilter magFilter,
+                                             bool generateMips)
+    {
+        GLuint id = 0;
+        glGenTextures(1, &id);
+        glBindTexture(GL_TEXTURE_3D, id);
+
+        glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, toGLWrap(wrap));
+        glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, toGLWrap(wrap));
+        glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, toGLWrap(wrap));
+        glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER,
+                        toGLMinFilter(minFilter, generateMips));
+        glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER,
+                        toGLMagFilter(magFilter));
+
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexImage3D(GL_TEXTURE_3D, 0, toGLInternalFormat(format),
+                     width, height, depth, 0, toGLBaseFormat(format),
+                     GL_UNSIGNED_BYTE, data);
+        if (generateMips)
+            glGenerateMipmap(GL_TEXTURE_3D);
+
+        glBindTexture(GL_TEXTURE_3D, 0);
         return static_cast<uint32_t>(id);
     }
 

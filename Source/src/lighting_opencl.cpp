@@ -524,16 +524,17 @@ namespace lightingcl
             }
         }
 
-        // Lights (4 float4s each).
+        // Lights (5 float4s each).
         {
             std::vector<Vec4f> lightData;
-            lightData.reserve(scene.lights.size() * 4);
+            lightData.reserve(scene.lights.size() * 5);
             for (const OpenClLight &l : scene.lights)
             {
                 lightData.push_back(Vec4f{l.diffuse.x, l.diffuse.y, l.diffuse.z, l.power});
                 lightData.push_back(Vec4f{l.position.x, l.position.y, l.position.z, (float)l.type});
                 lightData.push_back(Vec4f{l.direction.x, l.direction.y, l.direction.z, l.cutOff});
                 lightData.push_back(Vec4f{l.outerCutOff, l.constant, l.linear, l.quadratic});
+                lightData.push_back(Vec4f{l.distance, 0.0f, 0.0f, 0.0f});
             }
             sb.lightCount = (int)scene.lights.size();
             if (lightData.empty())

@@ -1,5 +1,8 @@
 #include "kcamera.h"
 
+#include <algorithm>
+#include <cmath>
+
 #include <glm/gtc/quaternion.hpp>
 
 namespace kemena
@@ -17,6 +20,22 @@ namespace kemena
             if (node->getParent() != nullptr)
                 refreshWorldTransforms(node->getParent());
             node->calculateModelMatrix();
+        }
+
+        // Archimedes' constant (avoid M_PI, which MSVC only provides when
+        // _USE_MATH_DEFINES is defined before <cmath>).
+        constexpr float kCameraPi = 3.14159265358979323846f;
+
+        // Smooth pseudo-random wobble in roughly [-1, 1]. A sum of
+        // incommensurate sines never repeats exactly and has no discontinuities,
+        // which reads like organic camera shake rather than a pure tone.
+        // Evaluate the same phase/seed within a frame to get the same value
+        // (getViewMatrix() is called several times per frame).
+        float shakeWobble(float phase, float seed)
+        {
+            return std::sin(phase * 1.00f + seed) * 0.55f +
+                   std::sin(phase * 2.37f + seed * 1.7f + 1.31f) * 0.30f +
+                   std::sin(phase * 4.13f + seed * 2.9f + 4.17f) * 0.15f;
         }
     }
 
@@ -250,6 +269,10 @@ namespace kemena
                            : lookAt;
 
         kMat4 view       = glm::lookAt(eye, center, up);
+        // Shake is applied in view space so it works for both free and locked
+        // cameras without touching the authored transform.
+        if (shakeActive)
+            view = computeShakeTransform() * view;
         kMat4 projection = glm::perspective(glm::radians(fov), aspectRatio, nearClip, farClip);
 
         return projection * view * model;
@@ -273,6 +296,12 @@ namespace kemena
             view = glm::lookAt(eye, eye + (worldRot * kVec3(0.0f, 0.0f, -1.0f)), up);
         else if (cameraType == kCameraType::CAMERA_TYPE_LOCKED)
             view = glm::lookAt(eye, lookAt, up);
+
+        // Procedural shake: a small view-space translation + rotation applied
+        // on top of the regular view matrix. Deterministic for the current
+        // frame, so repeated calls (renderer/picking) agree.
+        if (shakeActive)
+            view = computeShakeTransform() * view;
 
         return view;
     }
@@ -343,6 +372,302 @@ namespace kemena
     void kCamera::setRotation(kQuat newRotation)
     {
         kObject::setRotation(newRotation);
+    }
+
+    // ------------------------------------------------------------------------
+    // Presentation effects: easing, screen fade, camera shake
+    // ------------------------------------------------------------------------
+
+    float kCamera::applyEase(kCameraEase ease, float t)
+    {
+        t = glm::clamp(t, 0.0f, 1.0f);
+
+        switch (ease)
+        {
+        case kCameraEase::Linear:
+            return t;
+        case kCameraEase::EaseIn:
+            return t * t;
+        case kCameraEase::EaseOut:
+        {
+            const float u = 1.0f - t;
+            return 1.0f - u * u;
+        }
+        case kCameraEase::EaseInOut:
+        {
+            if (t < 0.5f)
+                return 2.0f * t * t;
+            const float u = 1.0f - t;
+            return 1.0f - 2.0f * u * u;
+        }
+        case kCameraEase::SineIn:
+            return 1.0f - std::cos(t * kCameraPi * 0.5f);
+        case kCameraEase::SineOut:
+            return std::sin(t * kCameraPi * 0.5f);
+        case kCameraEase::SineInOut:
+            return 0.5f * (1.0f - std::cos(kCameraPi * t));
+        case kCameraEase::CubicIn:
+            return t * t * t;
+        case kCameraEase::CubicOut:
+        {
+            const float u = 1.0f - t;
+            return 1.0f - u * u * u;
+        }
+        case kCameraEase::CubicInOut:
+        {
+            if (t < 0.5f)
+                return 4.0f * t * t * t;
+            const float u = 1.0f - t;
+            return 1.0f - 4.0f * u * u * u;
+        }
+        case kCameraEase::QuintIn:
+            return t * t * t * t * t;
+        case kCameraEase::QuintOut:
+        {
+            const float u = 1.0f - t;
+            return 1.0f - u * u * u * u * u;
+        }
+        case kCameraEase::QuintInOut:
+        {
+            if (t < 0.5f)
+                return 16.0f * t * t * t * t * t;
+            const float u = 1.0f - t;
+            return 1.0f - 16.0f * u * u * u * u * u;
+        }
+        case kCameraEase::Exponential:
+            // Exponential ease-out: fast approach, long settle.
+            return t >= 1.0f ? 1.0f : 1.0f - std::pow(2.0f, -10.0f * t);
+        case kCameraEase::ExponentialIn:
+            return t <= 0.0f ? 0.0f : std::pow(2.0f, 10.0f * (t - 1.0f));
+        case kCameraEase::ExponentialInOut:
+        {
+            if (t <= 0.0f)
+                return 0.0f;
+            if (t >= 1.0f)
+                return 1.0f;
+            if (t < 0.5f)
+                return 0.5f * std::pow(2.0f, 20.0f * t - 10.0f);
+            return 1.0f - 0.5f * std::pow(2.0f, -20.0f * t + 10.0f);
+        }
+        case kCameraEase::SmoothStep:
+            return t * t * (3.0f - 2.0f * t);
+        case kCameraEase::SmootherStep:
+            return t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
+        case kCameraEase::BounceOut:
+        {
+            const float n1 = 7.5625f;
+            const float d1 = 2.75f;
+            if (t < 1.0f / d1)
+                return n1 * t * t;
+            if (t < 2.0f / d1)
+            {
+                const float u = t - 1.5f / d1;
+                return n1 * u * u + 0.75f;
+            }
+            if (t < 2.5f / d1)
+            {
+                const float u = t - 2.25f / d1;
+                return n1 * u * u + 0.9375f;
+            }
+            const float u = t - 2.625f / d1;
+            return n1 * u * u + 0.984375f;
+        }
+        case kCameraEase::ElasticOut:
+        {
+            if (t <= 0.0f)
+                return 0.0f;
+            if (t >= 1.0f)
+                return 1.0f;
+            const float c4 = (2.0f * kCameraPi) / 3.0f;
+            return std::pow(2.0f, -10.0f * t) * std::sin((t * 10.0f - 0.75f) * c4) + 1.0f;
+        }
+        }
+
+        return t;
+    }
+
+    void kCamera::fadeIn(kVec3 color, float duration, kCameraEase ease)
+    {
+        // Start fully covered by the colour, then reveal the scene.
+        fadeColor = color;
+        fadeAlpha = 1.0f;
+        fadeFromAlpha = 1.0f;
+        fadeToAlpha = 0.0f;
+        fadeDuration = std::max(duration, 0.0f);
+        fadeElapsed = 0.0f;
+        fadeEase = ease;
+
+        if (fadeDuration <= 0.0f)
+        {
+            fadeAlpha = fadeToAlpha;
+            fadeActive = false;
+        }
+        else
+            fadeActive = true;
+    }
+
+    void kCamera::fadeOut(kVec3 color, float duration, kCameraEase ease)
+    {
+        // Start from the current overlay opacity so an interrupted fade-out
+        // continues smoothly from where the screen currently is.
+        fadeColor = color;
+        fadeFromAlpha = fadeAlpha;
+        fadeToAlpha = 1.0f;
+        fadeDuration = std::max(duration, 0.0f);
+        fadeElapsed = 0.0f;
+        fadeEase = ease;
+
+        if (fadeDuration <= 0.0f)
+        {
+            fadeAlpha = fadeToAlpha;
+            fadeActive = false;
+        }
+        else
+            fadeActive = true;
+    }
+
+    void kCamera::fadeTo(float alpha, kVec3 color, float duration, kCameraEase ease)
+    {
+        const float target = glm::clamp(alpha, 0.0f, 1.0f);
+        fadeColor = color;
+        fadeFromAlpha = fadeAlpha;
+        fadeToAlpha = target;
+        fadeDuration = std::max(duration, 0.0f);
+        fadeElapsed = 0.0f;
+        fadeEase = ease;
+
+        if (fadeDuration <= 0.0f)
+        {
+            fadeAlpha = target;
+            fadeActive = false;
+        }
+        else
+            fadeActive = true;
+    }
+
+    void kCamera::cancelFade()
+    {
+        fadeActive = false;
+        fadeElapsed = 0.0f;
+    }
+
+    void kCamera::setFade(float alpha, kVec3 color)
+    {
+        fadeAlpha = glm::clamp(alpha, 0.0f, 1.0f);
+        fadeColor = color;
+        fadeActive = false;
+        fadeElapsed = 0.0f;
+    }
+
+    void kCamera::shake(float strength, float duration, float frequency)
+    {
+        shakeStrength = std::max(strength, 0.0f);
+        shakeDuration = std::max(duration, 0.0f);
+        shakeFrequency = std::max(frequency, 0.0f);
+        shakeElapsed = 0.0f;
+        shakeTime = 0.0f;
+        shakeActive = (shakeStrength > 0.0f && shakeDuration > 0.0f);
+    }
+
+    void kCamera::stopShake()
+    {
+        shakeActive = false;
+        shakeElapsed = 0.0f;
+        shakeTime = 0.0f;
+    }
+
+    void kCamera::computeShakePose(kVec3 &outPosition, kVec3 &outAngles) const
+    {
+        outPosition = kVec3(0.0f);
+        outAngles = kVec3(0.0f);
+        if (!shakeActive)
+            return;
+
+        const float duration = std::max(shakeDuration, 1e-4f);
+        const float t = glm::clamp(shakeElapsed / duration, 0.0f, 1.0f);
+
+        // Quadratic falloff: the shake hits at full strength and settles out.
+        const float envelope = (1.0f - t) * (1.0f - t);
+        const float amplitude = shakeStrength * envelope;
+
+        const float phase = shakeTime * shakeFrequency;
+
+        // Camera-local displacement (x = right, y = up, z = forward), with the
+        // depth channel damped so the view does not visibly "zoom".
+        outPosition = kVec3(shakeWobble(phase, 0.0f),
+                           shakeWobble(phase, 11.3f),
+                           shakeWobble(phase, 23.7f) * 0.35f) * amplitude;
+
+        // Rotational kick (~2 degrees per unit of strength), with roll slightly
+        // stronger because it reads most clearly on screen.
+        const float angularAmplitude = amplitude * 0.035f; // radians
+        outAngles = kVec3(shakeWobble(phase, 37.1f) * angularAmplitude,
+                          shakeWobble(phase, 53.9f) * angularAmplitude,
+                          shakeWobble(phase, 71.3f) * angularAmplitude * 1.5f);
+    }
+
+    kVec3 kCamera::getShakeOffset() const
+    {
+        kVec3 position, angles;
+        computeShakePose(position, angles);
+        return position;
+    }
+
+    kMat4 kCamera::computeShakeTransform() const
+    {
+        kVec3 position, angles;
+        computeShakePose(position, angles);
+        if (!shakeActive)
+            return kMat4(1.0f);
+
+        // Shake is expressed in camera-local axes, which are also the view
+        // space axes. Translating the view by -offset moves the camera by
+        // +offset; the rotations then tilt the view about the camera axes.
+        kMat4 transform(1.0f);
+        transform = glm::translate(transform, -position);
+        transform = glm::rotate(transform, angles.x, kVec3(1.0f, 0.0f, 0.0f));
+        transform = glm::rotate(transform, angles.y, kVec3(0.0f, 1.0f, 0.0f));
+        transform = glm::rotate(transform, angles.z, kVec3(0.0f, 0.0f, 1.0f));
+        return transform;
+    }
+
+    void kCamera::update(float deltaTime)
+    {
+        if (deltaTime <= 0.0f)
+            return;
+
+        // Advance the screen fade.
+        if (fadeActive)
+        {
+            fadeElapsed += deltaTime;
+            const float t = (fadeDuration <= 0.0f)
+                                ? 1.0f
+                                : glm::clamp(fadeElapsed / fadeDuration, 0.0f, 1.0f);
+            // Clamp after mixing: overshooting curves (ElasticOut) may produce
+            // values just outside [0,1].
+            fadeAlpha = glm::clamp(
+                glm::mix(fadeFromAlpha, fadeToAlpha, applyEase(fadeEase, t)),
+                0.0f, 1.0f);
+            if (t >= 1.0f)
+            {
+                fadeAlpha = fadeToAlpha;
+                fadeActive = false;
+            }
+        }
+
+        // Advance the shake. The noise phase keeps accumulating so the wobble
+        // does not restart from zero on subsequent shakes.
+        if (shakeActive)
+        {
+            shakeElapsed += deltaTime;
+            shakeTime += deltaTime;
+            if (shakeElapsed >= shakeDuration)
+            {
+                shakeActive = false;
+                shakeElapsed = 0.0f;
+                shakeTime = 0.0f;
+            }
+        }
     }
 
     json kCamera::serialize()
@@ -436,6 +761,14 @@ namespace kemena
             {"fog_anisotropy", screenEffects.fogAnisotropy},
             {"fog_sun_strength", screenEffects.fogSunStrength},
             {"fog_color", {screenEffects.fogColorR, screenEffects.fogColorG, screenEffects.fogColorB}},
+            {"fog_volumetric", screenEffects.fogVolumetric},
+            {"fog_noise_scale", screenEffects.fogNoiseScale},
+            {"fog_noise_strength", screenEffects.fogNoiseStrength},
+            {"fog_noise_speed", screenEffects.fogNoiseSpeed},
+            {"fog_height_falloff", screenEffects.fogHeightFalloff},
+            {"fog_max_distance", screenEffects.fogMaxDistance},
+            {"fog_steps", screenEffects.fogSteps},
+            {"fog_light_strength", screenEffects.fogLightStrength},
             {"refraction", screenEffects.refraction},
             {"refraction_strength", screenEffects.refractionStrength},
             {"refraction_scale", screenEffects.refractionScale},

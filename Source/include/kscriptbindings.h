@@ -17,6 +17,7 @@
 #include "kexport.h"
 #include "kdatatype.h"
 #include "kscriptmanager.h"
+#include <vector>
 
 namespace kemena
 {
@@ -109,8 +110,34 @@ namespace kemena
         kVec3 fadeColor = {0.0f, 0.0f, 0.0f}; ///< Screen fade colour.
     };
 
+    /**
+     * @brief One evaluated UI-widget value from the active cinematic.
+     *
+     * Cinematic documents may carry tracks that animate widgets inside the .ui
+     * layout displayed by a scene object. The cinematic player evaluates those
+     * tracks alongside the scene-object transforms and publishes the sampled
+     * values through getCinematicUiOverrides(); the UI renderer applies them on
+     * top of the static layout without mutating the .ui document.
+     */
+    struct kCinematicUiValue
+    {
+        kString objectUuid; ///< Scene object that displays the .ui layout.
+        int     widgetId = -1; ///< Target widget id inside the layout.
+        int     channel = 0;   ///< 0 = X, 1 = Y, 2 = Scale, 3 = Rotation (deg), 4 = Opacity, 5 = Frame.
+        float   value = 0.0f;  ///< Sampled channel value.
+    };
+
     /** @brief Returns the cinematic player state (always succeeds). */
     KEMENA3D_API void getCinematicStatus(kCinematicStatus &out);
+
+    /**
+     * @brief Copies the UI-widget values sampled at the current cinematic time.
+     *
+     * Empty when no cinematic is active. The vector is rebuilt every time the
+     * player poses the scene and cleared when playback stops or returns to the
+     * game camera, so the UI snaps back to its authored values afterwards.
+     */
+    KEMENA3D_API void getCinematicUiOverrides(std::vector<kCinematicUiValue> &out);
 
     /** @brief Loads and starts a .cinematic document in @p world from time 0. */
     KEMENA3D_API bool playCinematicFile(kWorld *world, const kString &path);

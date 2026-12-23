@@ -460,11 +460,12 @@ inline float3 normal_at_hit(__global const float4 *tris, int triIdx, float u, fl
 R"CLC(
 // ---------------------------------------------------------------------------
 // Direct lighting (sun / point / spot) with shadow rays
-// lightData layout per light (4 float4s):
+// lightData layout per light (5 float4s):
 //   [0] diffuse.rgb, power
 //   [1] position.xyz, (float)type
 //   [2] direction.xyz, cutOff
 //   [3] outerCutOff, constant, linear, quadratic
+//   [4] distance, 0, 0, 0
 // ---------------------------------------------------------------------------
 inline float3 direct_lighting(SCENE_PARAMS,
                               float3 pos, float3 shadingNormal, float3 geoNormal,
@@ -474,10 +475,11 @@ inline float3 direct_lighting(SCENE_PARAMS,
     float3 origin = pos + geoNormal * RAY_BIAS;
     for (int li = 0; li < lightCount; ++li)
     {
-        float4 l0 = lightData[li * 4 + 0];
-        float4 l1 = lightData[li * 4 + 1];
-        float4 l2 = lightData[li * 4 + 2];
-        float4 l3 = lightData[li * 4 + 3];
+        float4 l0 = lightData[li * 5 + 0];
+        float4 l1 = lightData[li * 5 + 1];
+        float4 l2 = lightData[li * 5 + 2];
+        float4 l3 = lightData[li * 5 + 3];
+        float4 l4 = lightData[li * 5 + 4];
         float power = l0.w;
         if (power <= 0.0f)
             continue;
@@ -520,6 +522,11 @@ inline float3 direct_lighting(SCENE_PARAMS,
                     ? clamp((theta - outerCutOff) / eps, 0.0f, 1.0f)
                     : ((theta >= cutOff) ? 1.0f : 0.0f);
                 att *= spot;
+                if (l4.x > 0.0f)
+                {
+                    float x = clamp(1.0f - dist / l4.x, 0.0f, 1.0f);
+                    att *= x * x;
+                }
             }
             radiancePower = att;
             maxDistance = dist - 0.01f;
@@ -546,10 +553,11 @@ inline float3 probe_direct_lighting(SCENE_PARAMS, float3 pos)
     float3 sum = (float3)(0.0f);
     for (int li = 0; li < lightCount; ++li)
     {
-        float4 l0 = lightData[li * 4 + 0];
-        float4 l1 = lightData[li * 4 + 1];
-        float4 l2 = lightData[li * 4 + 2];
-        float4 l3 = lightData[li * 4 + 3];
+        float4 l0 = lightData[li * 5 + 0];
+        float4 l1 = lightData[li * 5 + 1];
+        float4 l2 = lightData[li * 5 + 2];
+        float4 l3 = lightData[li * 5 + 3];
+        float4 l4 = lightData[li * 5 + 4];
         float power = l0.w;
         if (power <= 0.0f)
             continue;
@@ -588,6 +596,11 @@ inline float3 probe_direct_lighting(SCENE_PARAMS, float3 pos)
                     ? clamp((theta - outerCutOff) / eps, 0.0f, 1.0f)
                     : ((theta >= cutOff) ? 1.0f : 0.0f);
                 att *= spot;
+                if (l4.x > 0.0f)
+                {
+                    float x = clamp(1.0f - dist / l4.x, 0.0f, 1.0f);
+                    att *= x * x;
+                }
             }
             radiancePower = att;
             maxDistance = dist - 0.01f;

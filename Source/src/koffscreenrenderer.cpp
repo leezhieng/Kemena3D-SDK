@@ -1064,6 +1064,28 @@ void kOffscreenRenderer::render(kWorld *world, kScene *scene, kCamera *camera)
         // resolution — stop following a parented (player) camera.
         shader->setValue("viewPos",          camera->getGlobalPosition());
 
+        // Volume / 3D-texture shaders raymarch in object space.
+        {
+            bool hasVolumeSampler = false;
+            for (const auto &pv : mesh->getMaterial()->getParams())
+                if (pv.second.type == kMaterialParamType::SAMPLER3D)
+                {
+                    hasVolumeSampler = true;
+                    break;
+                }
+            if (hasVolumeSampler)
+            {
+                shader->setValue("inverseModelMatrix",
+                                 glm::inverse(mesh->getModelMatrixWorld()));
+                const kAABB &lb = mesh->getLocalAABB();
+                if (lb.isValid())
+                {
+                    shader->setValue("volumeBoundsMin", lb.min);
+                    shader->setValue("volumeBoundsMax", lb.max);
+                }
+            }
+        }
+
         shader->setValue("material.tiling",    mesh->getMaterial()->getUvTiling());
         shader->setValue("material.ambient",   mesh->getMaterial()->getAmbientColor());
         shader->setValue("material.diffuse",   mesh->getMaterial()->getDiffuseColor());
@@ -1104,14 +1126,18 @@ void kOffscreenRenderer::render(kWorld *world, kScene *scene, kCamera *camera)
         shader->setValue("has_specularMap",          false);
         shader->setValue("has_glossinessMap",        false);
         shader->setValue("has_emissiveMap",          false);
-        shader->setValue("has_metallicRoughnessMap", false);
-        shader->setValue("has_aoMap",                false);
+        shader->setValue("has_metalRoughAOMap",      false);
         // The offscreen renderer shares shader programs with the main
         // renderer, so light-probe, reflection-probe and dynamic-shadow
         // uniforms can still hold values from the previous editor frame.
         // Reset them explicitly and point the probe samplers at their own
         // units so they never alias a 2D texture unit.
         shader->setValue("hasLightmap",       false);
+        // Offscreen previews/bakes do not project light cookies; clear the
+        // count shared programs may carry from an editor frame.
+        shader->setValue("cookieLightCount",  0);
+        shader->setValue("spotShadowLightIndex", -1);
+        shader->setValue("pointShadowLightIndex", -1);
         shader->setValue("lightProbeCount",   0);
         shader->setValue("reflectionProbeCount", 0);
         shader->setValue("reflectionProbe0", 12);
@@ -1354,7 +1380,9 @@ void kOffscreenRenderer::render(kWorld *world, kScene *scene, kCamera *camera)
         // camera preview gets the same indirect ambient as the Game panel.
         if (!useLightmap && scene != nullptr && !lightProbeCache.empty())
         {
-            constexpr int kMaxLightProbeUniforms = 32;
+        // Keep in sync with K_MAX_LIGHT_PROBES in the GLSL shaders (fragment
+        // constant-register budget).
+        constexpr int kMaxLightProbeUniforms = 24;
             std::vector<float> probePosX((size_t)kMaxLightProbeUniforms, 0.0f);
             std::vector<float> probePosY((size_t)kMaxLightProbeUniforms, 0.0f);
             std::vector<float> probePosZ((size_t)kMaxLightProbeUniforms, 0.0f);
@@ -1515,6 +1543,21 @@ void kOffscreenRenderer::render(kWorld *world, kScene *scene, kCamera *camera)
                         paramTexUnit++;
                     }
                     break;
+                case kMaterialParamType::SAMPLER3D:
+                    if (p.texture && paramTexUnit < planarReservedUnit)
+                    {
+                        int unit = driver->getTextureUnitForSampler(
+                            shader->getShaderProgram(), pn);
+                        if (unit < 0)
+                        {
+                            unit = paramTexUnit;
+                            shader->setValue(pn, unit);
+                        }
+                        driver->bindTexture3D(unit, p.texture->getTextureID());
+                        shader->setValue("has_" + pn, true);
+                        paramTexUnit++;
+                    }
+                    break;
             }
         }
 
@@ -1525,6 +1568,7 @@ void kOffscreenRenderer::render(kWorld *world, kScene *scene, kCamera *camera)
         {
             driver->unbindTexture2D(k);
             driver->unbindTextureCube(k);
+            driver->unbindTexture3D(k);
         }
 
         for (int i = 3; i >= 0; --i)
@@ -1589,6 +1633,7 @@ void kOffscreenRenderer::render(kWorld *world, kScene *scene, kCamera *camera)
                                  glm::normalize(light->getGlobalRotation() * kVec3(0.0f, -1.0f, 0.0f)));
                 shader->setValue("spotLights[" + idx + "].cutOff",      light->getCutOff());
                 shader->setValue("spotLights[" + idx + "].outerCutOff", light->getOuterCutOff());
+                shader->setValue("spotLights[" + idx + "].distance",    light->getDistance());
                 shader->setValue("spotLights[" + idx + "].constant",    light->getConstant());
                 shader->setValue("spotLights[" + idx + "].linear",      light->getLinear());
                 shader->setValue("spotLights[" + idx + "].quadratic",   light->getQuadratic());

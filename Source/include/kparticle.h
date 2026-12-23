@@ -22,6 +22,8 @@ namespace kemena
     class kDriver;
     class kAssetManager;
     class kMesh;
+    class kAudioManager;
+    class kAudio;
 
     // =========================================================================
     // kParticle — Editor/runtime descriptor for a particle emitter
@@ -168,6 +170,8 @@ namespace kemena
         float   spriteFps     = 0.0f;///< Frames per second (0 = static frame).
         bool    spriteAnimate = true;///< Advance frames over particle age.
         bool    spriteRandomFrame = true; ///< Start at a random frame.
+        bool    spriteCropEnabled = false; ///< Use spriteCropRect instead of the whole texture.
+        kVec4   spriteCropRect = kVec4(0.0f, 0.0f, 1.0f, 1.0f); ///< Normalized (u0, v0, u1, v1) sprite-sheet region.
 
         kString meshUuid;            ///< Mesh asset UUID (mesh particle mode).
         kString meshPath;            ///< Resolved mesh file path (preferred at runtime).
@@ -177,6 +181,14 @@ namespace kemena
         float trailWidth   = 0.05f;  ///< Trail ribbon width (world units).
         float trailTime    = 0.3f;   ///< Trail length in seconds.
         int   trailSegments = 8;     ///< Maximum trail sample count.
+
+        // ---- Audio -----------------------------------------------------------
+        kString audioUuid;           ///< Audio asset UUID (editor authoring).
+        kString audioFile;           ///< Resolved audio file played when the emitter starts.
+        float   audioVolume  = 1.0f; ///< Sound effect volume (0 = silent, 1 = full).
+        bool    audioLoop    = false;///< Loop the sound effect while the emitter runs.
+        float   audioFadeIn  = 0.0f; ///< Fade-in duration in seconds on start.
+        float   audioFadeOut = 0.0f; ///< Fade-out duration in seconds on stop.
 
         // ---- Serialisation ---------------------------------------------------
         nlohmann::json toJson() const;
@@ -234,12 +246,21 @@ namespace kemena
         /** @brief Optional project root used to resolve relative texture/mesh paths. */
         void setAssetBasePath(const kString &path);
 
+        /**
+         * @brief Audio manager used to play emitter sound effects (may be null).
+         *
+         * The manager is borrowed, not owned.  Set this before addEmitter() for
+         * particle audio to play.
+         */
+        void setAudioManager(kAudioManager *manager);
+
         // --- Emitter registration ---------------------------------------------
         void addEmitter(const kParticle &particle, const kVec3 &worldPosition);
         void addEmitter(const kParticle &particle,
                         const kVec3 &worldPosition,
                         const kQuat &worldRotation,
-                        const kVec3 &worldScale = kVec3(1.0f));
+                        const kVec3 &worldScale = kVec3(1.0f),
+                        bool emitting = true);
         void removeEmitter(const kString &uuid);
         void clear();
 
@@ -249,10 +270,23 @@ namespace kemena
                                  const kQuat &worldRotation,
                                  const kVec3 &worldScale = kVec3(1.0f));
 
+        /**
+         * @brief Enables or disables new particle spawning for one emitter.
+         *
+         * Disabling stops emission rate, bursts and pre-emit, but particles
+         * already alive keep simulating and rendering until their lifetime
+         * ends. Used to honour a scene object's Active flag: an inactive
+         * object stops spawning while its live particles finish.
+         */
+        void setEmitterEmitting(const kString &uuid, bool emitting);
+
+        /** @brief True while the emitter is allowed to spawn new particles. */
+        bool isEmitterEmitting(const kString &uuid) const;
+
         /** @brief Simulates every emitter from scratch (pre-warm included). */
         void restart();
-        /** @brief Pauses/resumes simulation time (emitters keep their state). */
-        void setPaused(bool paused) { this->paused = paused; }
+        /** @brief Pauses/resumes simulation time and any emitter audio. */
+        void setPaused(bool paused);
         bool isPaused() const { return paused; }
 
         int getLiveParticleCount() const;
@@ -328,6 +362,7 @@ namespace kemena
             kMat4     lastWorldMatrix = kMat4(1.0f);
             float     emissionAccum = 0.0f;
             float     age = 0.0f;              ///< Seconds since this emitter's cycle started.
+            bool      emitting = true;         ///< False = stop spawning, let live particles expire.
             bool      started = false;
             bool      prewarmDone = false;
             bool      finished = false;
@@ -339,6 +374,9 @@ namespace kemena
             uint32_t textureId = 0;
             bool meshLoaded = false;
             kString meshGeometryKey;
+
+            // Audio triggered when this emitter starts a cycle.
+            kAudio *audioClip = nullptr;
         };
 
         // --- Simulation helpers
@@ -347,6 +385,12 @@ namespace kemena
         void applySpawnShape(Emitter &emitter, Particle &p) const;
         float sampleCurve(const std::vector<kParticle::CurveKey> &curve, float t, float fallback) const;
         kVec4 sampleColor(const std::vector<kParticle::ColorKey> &curve, float t, kVec4 fallback) const;
+
+        // --- Emitter audio helpers
+        void startEmitterAudio(Emitter &emitter);
+        void stopEmitterAudio(Emitter &emitter, bool fade);
+        void cleanupRetiredAudio();
+        void releaseAllAudio();
 
         // --- Rendering helpers
         void renderBillboards(Emitter &emitter,
@@ -365,6 +409,8 @@ namespace kemena
         bool initialized = false;
         bool paused = false;
         kAssetManager *assetManager = nullptr;
+        kAudioManager *audioManager  = nullptr;
+        std::vector<kAudio *> retiredAudio; ///< Clips fading out (reclaimed later).
         kString assetBasePath;
 
         uint32_t billboardShader = 0;

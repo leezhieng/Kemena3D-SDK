@@ -231,6 +231,9 @@ namespace kemena
         SetCinematicSpeed,  ///< Sets cinematic playback speed (1.0 = normal).
         GetCinematicSpeed,  ///< Reads cinematic playback speed.
 
+        // --- Native OS cursor (kept last to preserve serialised ids) ----------
+        SetCursor, ///< Selects the active native OS cursor by name.
+
         Count ///< Sentinel (number of node types).
     };
 

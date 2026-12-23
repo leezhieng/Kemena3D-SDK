@@ -31,6 +31,12 @@ namespace kemena
         int     attenuationModel = 2; ///< 0 = none, 1 = inverse, 2 = linear, 3 = exponential.
         float   minDistance = 1.0f;  ///< Distance at which attenuation begins.
         float   maxDistance = 100.0f;///< Distance beyond which the sound is inaudible.
+
+        // --- Fades / cross-fade ----------------------------------------------
+        float   fadeIn      = 0.0f;  ///< Fade-in duration in seconds when playback starts.
+        float   fadeOut     = 0.0f;  ///< Fade-out duration in seconds when playback stops.
+        kString crossFadeTarget = ""; ///< Audio asset UUID to cross-fade to when the clip ends.
+        float   crossFadeDuration = 0.0f; ///< Cross-fade duration in seconds into the target.
     };
 
     /**

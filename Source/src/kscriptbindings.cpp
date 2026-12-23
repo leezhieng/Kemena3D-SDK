@@ -13,6 +13,7 @@
 #include "kcharactercontroller.h"
 #include "kworld.h"
 #include "kcamera.h"
+#include "kcursor.h"
 #include "kfilesystem.h"
 
 #include <nlohmann/json.hpp>
@@ -168,6 +169,18 @@ namespace kemena
         kInputManager *im = g_boundManager ? g_boundManager->getInputManager() : nullptr;
         return im ? im->getAxis(action) : 0.0f;
     }
+    static void scriptSetCursor(const kString &name)
+    {
+        kCursor::set(name);
+    }
+    static void scriptResetCursor()
+    {
+        kCursor::reset();
+    }
+    static bool scriptHasCursor(const kString &name)
+    {
+        return kCursor::has(name);
+    }
     static void scriptPrint(const kString &msg)
     {
         kScriptManager::handleScriptPrint(msg.c_str());
@@ -272,9 +285,21 @@ namespace kemena
     static void  audioSetMaxDist(kAudio *a, float d)        { if (a) a->setMaxDistance(d); }
     static void  audioSetAttenuation(kAudio *a, int m)      { if (a) a->setAttenuationModel(m); }
     static void  audioSetRolloff(kAudio *a, float r)        { if (a) a->setRolloff(r); }
+    static void  audioFadeIn(kAudio *a, float d, float target) { if (a) a->fadeIn(d, target); }
+    static void  audioFadeOut(kAudio *a, float d, bool stop)   { if (a) a->fadeOut(d, stop); }
+    static float audioGetVolume(kAudio *a)                  { return a ? a->getVolume() : 0.0f; }
+    static float audioGetFadeVolume(kAudio *a)              { return a ? a->getFadeVolume() : 0.0f; }
+    static bool  audioIsFading(kAudio *a)                   { return a ? a->isFading() : false; }
     static bool  audioIsPlaying(kAudio *a)                  { return a ? a->isPlaying() : false; }
     static bool  audioIsPaused(kAudio *a)                   { return a ? a->isPaused() : false; }
     static bool  audioIsLooping(kAudio *a)                  { return a ? a->isLooping() : false; }
+
+    /** @brief Cross-fades from @p from to a new clip loaded from @p targetFile. */
+    static kAudio *scriptCrossFadeAudio(kAudio *from, const kString &targetFile, float duration)
+    {
+        kAudioManager *am = scriptAudioManager();
+        return am ? am->crossFade(from, targetFile, duration) : nullptr;
+    }
 
     // -----------------------------------------------------------------------
     // Animation wrappers
@@ -431,12 +456,39 @@ namespace kemena
             int   easing = 0; ///< Index into the editor's AnimEasing enum.
         };
 
-        enum class kCinematicProperty { Position = 0, Rotation, Scale, LookAt };
+        enum class kCinematicProperty
+        {
+            Position = 0, Rotation, Scale, LookAt,
+            UiX, UiY, UiScale, UiRotation, UiOpacity, UiFrame
+        };
+
+        bool cinematicPropertyIsUi(kCinematicProperty p)
+        {
+            return p == kCinematicProperty::UiX || p == kCinematicProperty::UiY ||
+                   p == kCinematicProperty::UiScale || p == kCinematicProperty::UiRotation ||
+                   p == kCinematicProperty::UiOpacity || p == kCinematicProperty::UiFrame;
+        }
+
+        /** @brief UI animation channel index (matches the editor's GuiWidgetChannel). */
+        int cinematicUiChannel(kCinematicProperty p)
+        {
+            switch (p)
+            {
+                case kCinematicProperty::UiX:        return 0;
+                case kCinematicProperty::UiY:        return 1;
+                case kCinematicProperty::UiScale:    return 2;
+                case kCinematicProperty::UiRotation: return 3;
+                case kCinematicProperty::UiOpacity:  return 4;
+                case kCinematicProperty::UiFrame:    return 5;
+                default: return -1;
+            }
+        }
 
         struct kCinematicTrack
         {
             std::string                     objectUuid;
             kCinematicProperty              property = kCinematicProperty::Position;
+            int                             widgetId = -1; ///< UI track: target widget id.
             std::vector<kCinematicKeyframe> keyframes;
         };
 
@@ -447,6 +499,35 @@ namespace kemena
             std::string objectUuid; ///< Empty = every object in the world.
             std::string params;     ///< JSON argument text (empty = no argument).
             bool        fired = false;
+        };
+
+        /** @brief A timed audio cue in a cinematic (fades + optional cross-fade). */
+        struct kCinematicAudioCue
+        {
+            float       time = 0.0f;
+            std::string audioUuid;
+            std::string audioFile;
+            std::string crossFadeTargetUuid;
+            std::string crossFadeTargetFile;
+            float       volume = 1.0f;
+            bool        loop = false;
+            float       fadeIn = 0.0f;
+            float       fadeOut = 0.0f;
+            float       crossFadeDuration = 0.0f;
+            bool        fired = false;
+        };
+
+        /** @brief A live clip started by a cinematic audio cue. */
+        struct kCinematicPlayingAudio
+        {
+            kAudio     *clip = nullptr;
+            std::string crossFadeTargetUuid;
+            std::string crossFadeTargetFile;
+            float       volume = 1.0f;
+            float       fadeOut = 0.0f;
+            float       crossFadeDuration = 0.0f;
+            bool        loop = false;
+            bool        crossFaded = false;
         };
 
         enum class kCinematicPhase { Inactive = 0, TransitionIn, Playing, Ending, Held };
@@ -463,6 +544,10 @@ namespace kemena
             std::string path;
             std::vector<kCinematicTrack> tracks;
             std::vector<kCinematicEvent> events;
+            std::vector<kCinematicAudioCue> audioCues;
+            std::vector<kCinematicPlayingAudio> playingAudio;
+            std::vector<kAudio *> retiredAudio; ///< Clips fading out (reclaimed on update).
+            std::vector<kCinematicUiValue> uiValues; ///< Sampled UI widget values (rebuilt per apply).
 
             std::string cameraUuid;
             int         transitionType = 0;      ///< 0 cut, 1 fade, 2 blend, 3 fade + blend.
@@ -643,9 +728,217 @@ namespace kemena
             g_cinematic.cameraOriginalSaved = false;
         }
 
+        // -------------------------------------------------------------------
+        // Cinematic audio (fade in/out + cross-fade cues)
+        // -------------------------------------------------------------------
+
+        /** @brief Resolves a cue's stored audio path (or asset UUID) to a playable file. */
+        std::string cinematicResolveAudioFile(const std::string &file, const std::string &uuid)
+        {
+            auto existsPath = [](const std::string &p) -> bool
+            {
+                if (p.empty())
+                    return false;
+                std::error_code ec;
+                return std::filesystem::exists(p, ec);
+            };
+
+            if (existsPath(file))
+                return file;
+
+            if (!g_cinematicBasePath.empty())
+            {
+                if (!file.empty())
+                {
+                    std::string cand = (std::filesystem::path(g_cinematicBasePath) / file).string();
+                    if (existsPath(cand))
+                        return cand;
+                }
+                if (!uuid.empty())
+                {
+                    static const char *exts[] = { ".wav", ".ogg", ".mp3", ".flac" };
+                    for (const char *ext : exts)
+                    {
+                        std::string cand = (std::filesystem::path(g_cinematicBasePath) /
+                                            "Library" / "ImportedAssets" / (uuid + ext)).string();
+                        if (existsPath(cand))
+                            return cand;
+                    }
+                }
+            }
+
+            // Standalone runtime / packaged game: resolve through the VFS.
+            if (!file.empty())
+            {
+                kString osPath = kFileSystem::resolveOSPath(file);
+                if (!osPath.empty())
+                    return osPath;
+            }
+            if (!uuid.empty())
+            {
+                static const char *exts[] = { ".wav", ".ogg", ".mp3", ".flac" };
+                for (const char *ext : exts)
+                {
+                    kString osPath = kFileSystem::resolveOSPath(
+                        kString("Library/ImportedAssets/") + uuid + ext);
+                    if (!osPath.empty())
+                        return osPath;
+                }
+            }
+
+            return {};
+        }
+
+        void cinematicStartAudioCue(const kCinematicAudioCue &cue)
+        {
+            kAudioManager *am = scriptAudioManager();
+            if (!am)
+                return;
+
+            const std::string path = cinematicResolveAudioFile(cue.audioFile, cue.audioUuid);
+            if (path.empty())
+                return;
+
+            kAudio *clip = am->loadAudio(path);
+            if (!clip)
+                return;
+
+            clip->setLooping(cue.loop);
+            clip->setVolume(cue.volume);
+            clip->setSpatialization(false);
+            if (cue.fadeIn > 0.0f)
+                clip->fadeIn(cue.fadeIn, cue.volume);
+            else
+                clip->play();
+
+            kCinematicPlayingAudio pa;
+            pa.clip = clip;
+            pa.crossFadeTargetUuid = cue.crossFadeTargetUuid;
+            pa.crossFadeTargetFile = cue.crossFadeTargetFile;
+            pa.volume = cue.volume;
+            pa.fadeOut = cue.fadeOut;
+            pa.crossFadeDuration = cue.crossFadeDuration;
+            pa.loop = cue.loop;
+            g_cinematic.playingAudio.push_back(pa);
+        }
+
+        void cinematicFireAudio()
+        {
+            for (auto &cue : g_cinematic.audioCues)
+            {
+                if (cue.fired)
+                    continue;
+                if (cue.time > g_cinematic.time + 1e-4f)
+                    break; // sorted by time
+                cue.fired = true;
+                cinematicStartAudioCue(cue);
+            }
+        }
+
+        void cinematicReclaimRetiredAudio()
+        {
+            if (g_cinematic.retiredAudio.empty())
+                return;
+            kAudioManager *am = scriptAudioManager();
+            if (!am)
+            {
+                g_cinematic.retiredAudio.clear();
+                return;
+            }
+            for (size_t i = 0; i < g_cinematic.retiredAudio.size();)
+            {
+                kAudio *clip = g_cinematic.retiredAudio[i];
+                if (!clip || !clip->isPlaying())
+                {
+                    if (clip)
+                        am->unloadAudio(clip);
+                    g_cinematic.retiredAudio.erase(g_cinematic.retiredAudio.begin() + (ptrdiff_t)i);
+                }
+                else
+                {
+                    ++i;
+                }
+            }
+        }
+
+        void cinematicStopAllAudio()
+        {
+            kAudioManager *am = scriptAudioManager();
+            for (auto &pa : g_cinematic.playingAudio)
+            {
+                if (!pa.clip)
+                    continue;
+                if (am && pa.fadeOut > 0.0f && pa.clip->isPlaying())
+                {
+                    pa.clip->fadeOut(pa.fadeOut, /*stopWhenDone*/ true);
+                    g_cinematic.retiredAudio.push_back(pa.clip);
+                }
+                else if (am)
+                {
+                    pa.clip->stop();
+                    am->unloadAudio(pa.clip);
+                }
+            }
+            g_cinematic.playingAudio.clear();
+            cinematicReclaimRetiredAudio();
+        }
+
+        void cinematicUpdateAudio()
+        {
+            kAudioManager *am = scriptAudioManager();
+            if (!am)
+                return;
+
+            cinematicReclaimRetiredAudio();
+
+            for (size_t i = 0; i < g_cinematic.playingAudio.size();)
+            {
+                kCinematicPlayingAudio &pa = g_cinematic.playingAudio[i];
+                if (!pa.clip)
+                {
+                    g_cinematic.playingAudio.erase(g_cinematic.playingAudio.begin() + (ptrdiff_t)i);
+                    continue;
+                }
+
+                // Cross-fade into the target clip once the primary clip ends.
+                if (!pa.crossFaded && !pa.crossFadeTargetFile.empty() && pa.clip->isAtEnd())
+                {
+                    pa.crossFaded = true;
+                    const std::string target = cinematicResolveAudioFile(pa.crossFadeTargetFile,
+                                                                         pa.crossFadeTargetUuid);
+                    if (!target.empty())
+                    {
+                        kAudio *oldClip = pa.clip;
+                        kAudio *next = am->crossFade(oldClip, target, pa.crossFadeDuration);
+                        if (next)
+                        {
+                            next->setLooping(pa.loop);
+                            next->setVolume(pa.volume);
+                            next->setSpatialization(false);
+                            g_cinematic.retiredAudio.push_back(oldClip);
+                            pa.clip = next;
+                            ++i;
+                            continue;
+                        }
+                    }
+                }
+
+                // Reclaim finished one-shots.
+                if (pa.clip->isAtEnd())
+                {
+                    am->unloadAudio(pa.clip);
+                    g_cinematic.playingAudio.erase(g_cinematic.playingAudio.begin() + (ptrdiff_t)i);
+                    continue;
+                }
+                ++i;
+            }
+        }
+
         void cinematicResetSession()
         {
             cinematicRestoreCameraState();
+            // Stop (or fade out) any audio cues started by the cinematic.
+            cinematicStopAllAudio();
             g_cinematic.camera = nullptr;
             g_cinematic.cameraActive = false;
             g_cinematic.cameraPoseOverridden = false;
@@ -657,6 +950,8 @@ namespace kemena
             g_cinematic.paused = false;
             g_cinematic.endReached = false;
             g_cinematic.hasStartPose = false;
+            // Drop UI overrides so the layouts snap back to their authored values.
+            g_cinematic.uiValues.clear();
         }
 
         // -------------------------------------------------------------------
@@ -665,6 +960,9 @@ namespace kemena
 
         void cinematicApply(float time)
         {
+            // Rebuilt from scratch each sample so a changed/stopped cinematic
+            // never leaves stale widget values behind.
+            g_cinematic.uiValues.clear();
             if (!g_boundWorld)
                 return;
 
@@ -679,6 +977,23 @@ namespace kemena
             {
                 if (track.keyframes.empty())
                     continue;
+
+                // UI widget tracks never move scene objects: the sampled scalar
+                // is published to the UI renderer via getCinematicUiOverrides().
+                if (cinematicPropertyIsUi(track.property))
+                {
+                    if (track.widgetId < 0)
+                        continue;
+                    const kVec3 v = cinematicSample(track, time);
+                    kCinematicUiValue out;
+                    out.objectUuid = track.objectUuid;
+                    out.widgetId   = track.widgetId;
+                    out.channel    = cinematicUiChannel(track.property);
+                    out.value      = v.x;
+                    g_cinematic.uiValues.push_back(out);
+                    continue;
+                }
+
                 auto it = byUuid.find(track.objectUuid);
                 if (it == byUuid.end() || !it->second)
                     continue;
@@ -701,6 +1016,8 @@ namespace kemena
                     case kCinematicProperty::LookAt:
                         if (kCamera *cam = cinematicCameraCast(obj))
                             cam->setLookAt(v);
+                        break;
+                    default:
                         break;
                 }
             }
@@ -766,6 +1083,7 @@ namespace kemena
             g_cinematic.loaded = false;
             g_cinematic.tracks.clear();
             g_cinematic.events.clear();
+            g_cinematic.audioCues.clear();
             g_cinematic.path     = path;
             g_cinematic.duration = 0.0f;
             g_cinematic.cameraUuid.clear();
@@ -837,11 +1155,24 @@ namespace kemena
                     kCinematicTrack track;
                     track.objectUuid = tj.value("objectUuid", std::string());
                     const std::string prop = tj.value("property", std::string("Position"));
-                    if (prop == "Rotation")      track.property = kCinematicProperty::Rotation;
-                    else if (prop == "Scale")    track.property = kCinematicProperty::Scale;
-                    else if (prop == "LookAt")   track.property = kCinematicProperty::LookAt;
-                    else if (prop == "Event")    continue; // events live in the global list
-                    else                         track.property = kCinematicProperty::Position;
+                    if (prop == "Rotation")       track.property = kCinematicProperty::Rotation;
+                    else if (prop == "Scale")     track.property = kCinematicProperty::Scale;
+                    else if (prop == "LookAt")    track.property = kCinematicProperty::LookAt;
+                    else if (prop == "UiX")       track.property = kCinematicProperty::UiX;
+                    else if (prop == "UiY")       track.property = kCinematicProperty::UiY;
+                    else if (prop == "UiScale")   track.property = kCinematicProperty::UiScale;
+                    else if (prop == "UiRotation")track.property = kCinematicProperty::UiRotation;
+                    else if (prop == "UiOpacity") track.property = kCinematicProperty::UiOpacity;
+                    else if (prop == "UiFrame")   track.property = kCinematicProperty::UiFrame;
+                    else if (prop == "Event")     continue; // events live in the global list
+                    else                          track.property = kCinematicProperty::Position;
+
+                    if (cinematicPropertyIsUi(track.property))
+                    {
+                        track.widgetId = tj.value("widgetId", -1);
+                        if (track.widgetId < 0)
+                            continue; // malformed UI track: skip it
+                    }
 
                     if (tj.contains("keyframes") && tj["keyframes"].is_array())
                     {
@@ -878,6 +1209,32 @@ namespace kemena
                 }
                 std::stable_sort(g_cinematic.events.begin(), g_cinematic.events.end(),
                     [](const kCinematicEvent &a, const kCinematicEvent &b) {
+                        return a.time < b.time;
+                    });
+            }
+
+            if (j.contains("audio") && j["audio"].is_array())
+            {
+                for (const auto &aj : j["audio"])
+                {
+                    kCinematicAudioCue cue;
+                    cue.time                = aj.value("time", 0.0f);
+                    cue.audioUuid           = aj.value("audioUuid", std::string());
+                    cue.audioFile           = aj.value("audioFile", std::string());
+                    cue.volume              = aj.value("volume", 1.0f);
+                    cue.loop                = aj.value("loop", false);
+                    cue.fadeIn              = aj.value("fadeIn", 0.0f);
+                    cue.fadeOut             = aj.value("fadeOut", 0.0f);
+                    cue.crossFadeTargetUuid = aj.value("crossFadeTargetUuid", std::string());
+                    cue.crossFadeTargetFile = aj.value("crossFadeTargetFile", std::string());
+                    cue.crossFadeDuration   = aj.value("crossFadeDuration", 0.0f);
+                    if (cue.audioFile.empty() && cue.audioUuid.empty() &&
+                        cue.crossFadeTargetFile.empty())
+                        continue;
+                    g_cinematic.audioCues.push_back(std::move(cue));
+                }
+                std::stable_sort(g_cinematic.audioCues.begin(), g_cinematic.audioCues.end(),
+                    [](const kCinematicAudioCue &a, const kCinematicAudioCue &b) {
                         return a.time < b.time;
                     });
             }
@@ -1094,6 +1451,8 @@ namespace kemena
         {
             for (auto &ev : g_cinematic.events)
                 ev.fired = ev.time < g_cinematic.time - 1e-4f;
+            for (auto &cue : g_cinematic.audioCues)
+                cue.fired = cue.time < g_cinematic.time - 1e-4f;
         }
 
         // -------------------------------------------------------------------
@@ -1130,6 +1489,8 @@ namespace kemena
                 g_cinematic.speed = 1.0f;
             for (auto &ev : g_cinematic.events)
                 ev.fired = false;
+            for (auto &cue : g_cinematic.audioCues)
+                cue.fired = false;
 
             kWorld *world = g_boundWorld;
             if (world && !g_cinematic.cameraUuid.empty())
@@ -1276,6 +1637,9 @@ namespace kemena
                 return;
             g_cinematic.endReached = true;
 
+            // Fade out / stop every audio cue initiated by this cinematic.
+            cinematicStopAllAudio();
+
             if (g_cinematic.endMode == 1 && g_cinematic.endFade > 0.001f)
             {
                 g_cinematic.phase = kCinematicPhase::Ending;
@@ -1302,6 +1666,7 @@ namespace kemena
             g_cinematic.active = false;
             g_cinematic.phase = kCinematicPhase::Inactive;
             g_cinematic.fadeAlpha = 0.0f;
+            g_cinematic.uiValues.clear();
         }
 
         void cinematicUpdatePlaying(float dt)
@@ -1316,10 +1681,13 @@ namespace kemena
                     g_cinematic.time = duration;
                 cinematicApply(g_cinematic.time);
                 cinematicFireEvents();
+                cinematicFireAudio();
+                cinematicUpdateAudio();
             }
             else
             {
                 cinematicApply(g_cinematic.time);
+                cinematicUpdateAudio();
             }
 
             if (duration > 0.0f && g_cinematic.time >= duration - 1e-5f)
@@ -1351,6 +1719,7 @@ namespace kemena
                 g_cinematic.cameraActive = false;
                 g_cinematic.active = false;
                 g_cinematic.phase = kCinematicPhase::Inactive;
+                g_cinematic.uiValues.clear();
             }
         }
 
@@ -1484,10 +1853,24 @@ namespace kemena
 
     void updateCinematicPlayback(float deltaTime)
     {
+        // Retired audio clips finish fading on miniaudio's thread; reclaim them
+        // even while no cinematic is active.
+        cinematicReclaimRetiredAudio();
+
         if (!g_cinematic.active)
             return;
         if (g_cinematic.paused && g_cinematic.phase != kCinematicPhase::Ending)
+        {
+            // Keep cinematic audio in sync with the frozen timeline.
+            for (auto &pa : g_cinematic.playingAudio)
+                if (pa.clip && pa.clip->isPlaying())
+                    pa.clip->pause();
             return;
+        }
+        // Resume any clips paused by the pause above.
+        for (auto &pa : g_cinematic.playingAudio)
+            if (pa.clip && pa.clip->isPaused())
+                pa.clip->resume();
 
         switch (g_cinematic.phase)
         {
@@ -1532,6 +1915,11 @@ namespace kemena
         out.cameraUuid = g_cinematic.cameraUuid;
         out.fadeAlpha = g_cinematic.fadeAlpha;
         out.fadeColor = g_cinematic.currentFadeColor;
+    }
+
+    void getCinematicUiOverrides(std::vector<kCinematicUiValue> &out)
+    {
+        out = g_cinematic.uiValues;
     }
 
     bool playCinematicFile(kWorld *world, const kString &path)
@@ -1753,6 +2141,16 @@ namespace kemena
                                     asFUNCTION(audioSetAttenuation), asCALL_CDECL_OBJFIRST); assert(r >= 0);
         r = e->RegisterObjectMethod("kAudio", "void setRolloff(float)",
                                     asFUNCTION(audioSetRolloff), asCALL_CDECL_OBJFIRST); assert(r >= 0);
+        r = e->RegisterObjectMethod("kAudio", "void fadeIn(float, float)",
+                                    asFUNCTION(audioFadeIn), asCALL_CDECL_OBJFIRST); assert(r >= 0);
+        r = e->RegisterObjectMethod("kAudio", "void fadeOut(float, bool)",
+                                    asFUNCTION(audioFadeOut), asCALL_CDECL_OBJFIRST); assert(r >= 0);
+        r = e->RegisterObjectMethod("kAudio", "float getVolume() const",
+                                    asFUNCTION(audioGetVolume), asCALL_CDECL_OBJFIRST); assert(r >= 0);
+        r = e->RegisterObjectMethod("kAudio", "float getFadeVolume() const",
+                                    asFUNCTION(audioGetFadeVolume), asCALL_CDECL_OBJFIRST); assert(r >= 0);
+        r = e->RegisterObjectMethod("kAudio", "bool isFading() const",
+                                    asFUNCTION(audioIsFading), asCALL_CDECL_OBJFIRST); assert(r >= 0);
         r = e->RegisterObjectMethod("kAudio", "bool isPlaying() const",
                                     asFUNCTION(audioIsPlaying), asCALL_CDECL_OBJFIRST); assert(r >= 0);
         r = e->RegisterObjectMethod("kAudio", "bool isPaused() const",
@@ -1894,6 +2292,13 @@ namespace kemena
                                       asFUNCTION(scriptPrint), asCALL_CDECL); assert(r >= 0);
         r = e->RegisterGlobalFunction("void printConsole(const string &in)",
                                       asFUNCTION(scriptPrint), asCALL_CDECL); assert(r >= 0);
+        // --- Native OS cursor (rendered by the OS, not the engine) -------------
+        r = e->RegisterGlobalFunction("void setCursor(const string &in)",
+                                      asFUNCTION(scriptSetCursor), asCALL_CDECL); assert(r >= 0);
+        r = e->RegisterGlobalFunction("void resetCursor()",
+                                      asFUNCTION(scriptResetCursor), asCALL_CDECL); assert(r >= 0);
+        r = e->RegisterGlobalFunction("bool hasCursor(const string &in)",
+                                      asFUNCTION(scriptHasCursor), asCALL_CDECL); assert(r >= 0);
         // --- Named input ------------------------------------------------------
         r = e->RegisterGlobalFunction("bool getAction(const string &in)",
                                       asFUNCTION(scriptGetAction), asCALL_CDECL); assert(r >= 0);
@@ -1911,6 +2316,8 @@ namespace kemena
                                       asFUNCTION(scriptUnloadAudio), asCALL_CDECL); assert(r >= 0);
         r = e->RegisterGlobalFunction("void playAudio(const string &in, bool, float, float)",
                                       asFUNCTION(scriptPlayAudio), asCALL_CDECL); assert(r >= 0);
+        r = e->RegisterGlobalFunction("kAudio@ crossFadeAudio(kAudio@, const string &in, float)",
+                                      asFUNCTION(scriptCrossFadeAudio), asCALL_CDECL); assert(r >= 0);
         r = e->RegisterGlobalFunction("void stopAllAudio()",
                                       asFUNCTION(scriptStopAllAudio), asCALL_CDECL); assert(r >= 0);
         r = e->RegisterGlobalFunction("void setMasterVolume(float)",

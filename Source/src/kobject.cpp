@@ -720,6 +720,10 @@ namespace kemena
                     {"attenuation_model", as.attenuationModel},
                     {"min_distance",  as.minDistance},
                     {"max_distance",  as.maxDistance},
+                    {"fade_in",       as.fadeIn},
+                    {"fade_out",      as.fadeOut},
+                    {"cross_fade_target", as.crossFadeTarget},
+                    {"cross_fade_duration", as.crossFadeDuration},
                 });
             }
         }

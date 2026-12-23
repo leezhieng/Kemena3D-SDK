@@ -283,6 +283,14 @@ namespace kemena
             float fogAnisotropy = 0.5f;     ///< Henyey-Greenstein g (-0.9..0.9).
             float fogSunStrength = 0.6f;    ///< Directional sun-scattering amount.
             kVec3 fogColor = kVec3(0.65f, 0.72f, 0.82f); ///< Ambient fog colour.
+            bool  fogVolumetric = false;     ///< Ray-marched fog/light shafts.
+            float fogNoiseScale = 0.08f;     ///< 3D noise frequency (per world unit).
+            float fogNoiseStrength = 0.55f;  ///< 0 = uniform density, 1 = strong noise.
+            float fogNoiseSpeed = 0.05f;     ///< Noise scroll speed.
+            float fogHeightFalloff = 0.03f;  ///< Exponential height falloff.
+            float fogMaxDistance = 100.0f;   ///< Maximum ray-march distance.
+            int   fogSteps = 32;             ///< Ray-march sample count.
+            float fogLightStrength = 1.0f;   ///< Spot/point in-scattering strength.
 
             // ---- Screen-space refraction (noise + depth-normal lensing) ----
             bool  refraction = false;
@@ -350,7 +358,7 @@ namespace kemena
             {
                 return ssao || ssr || ssrPlanarReflection || ssgi || hdr || toneMap ||
                        contactShadows || bloom || lensFlare || lensDirt || waterDrops ||
-                       depthOfField || motionBlur || fogScattering ||
+                       depthOfField || motionBlur || fogScattering || fogVolumetric ||
                        refraction || subsurface || vignette || fisheye ||
                        fxaa || taa || chromaticAberration || filmGrain || godRays;
             }
@@ -770,6 +778,37 @@ namespace kemena
          */
         void renderParticles(kWorld *world);
 
+        /**
+         * @brief Draws one world-space GUI panel quad.
+         *
+         * The editor renders an ImGui-based 2D GUI into a texture and calls
+         * this to place it on a 3D plane. The quad is a unit XY quad transformed
+         * by @p modelMatrix; it is unlit, alpha-blended and depth-tested against
+         * the scene (without writing depth).
+         *
+         * @param quadShader  Unlit textured-quad shader (SHADER_WORLD_UI).
+         * @param modelMatrix World transform of the panel (rotation/scale/position).
+         * @param textureId   Colour texture containing the premultiplied GUI image.
+         * @param textureW    Width of @p textureId in pixels.
+         * @param textureH    Height of @p textureId in pixels.
+         * @param camera      Camera providing view/projection matrices.
+         */
+        void renderWorldUiQuad(kShader *quadShader, const kMat4 &modelMatrix,
+                               uint32_t textureId, int textureW, int textureH,
+                               kCamera *camera);
+
+        /**
+         * @brief Binds the resolved scene FBO for a world-space GUI draw pass.
+         *
+         * Call after render() and before renderScreenPost() (or before the
+         * viewport image is consumed). Sets depth-test-against-scene with no
+         * depth writes and premultiplied alpha blending.
+         * @return false when no scene colour buffer is available.
+         */
+        bool beginWorldUiPass();
+        /** @brief Ends a pass begun with beginWorldUiPass(). */
+        void endWorldUiPass();
+
     protected:
     private:
         kString engineName;           ///< Optional application name for diagnostics.
@@ -849,6 +888,8 @@ namespace kemena
 
         /** @brief (Re)allocates the cascade depth texture array at @p resolution. */
         void rebuildShadowResources(int resolution);
+        void ensureFogNoiseTexture();
+        void ensureWorldUiQuad();
 
         /**
          * @brief Recursively renders the scene graph into the picking FBO.
@@ -887,6 +928,7 @@ namespace kemena
         bool skipScreenQuad = false;     ///< When true, skip the fullscreen-quad blit (FBO still populated).
         kShader *screenShader = nullptr; ///< Full-screen post-process shader.
         uint32_t quadVao = 0, quadVbo = 0, quadEbo = 0; ///< GPU buffers for the full-screen quad.
+        uint32_t worldUiVao = 0, worldUiVbo = 0; ///< GPU quad for world-space GUI panels.
         uint32_t fbo = 0, fboTexColor = 0, rboDepth = 0; ///< Resolved single-sample FBO and its color/depth attachments.
         uint32_t fboMsaa = 0, fboTexColorMsaa = 0, rboDepthMsaa = 0; ///< Multisample FBO resolved into the single-sample FBO.
         uint32_t fboTexDepth = 0;        ///< Resolved depth+stencil texture sampled by the post effects.
@@ -932,6 +974,7 @@ namespace kemena
         kScene *screenPostScene = nullptr;       ///< Scene rendered by the last render() call.
         float postAutoExposureCurrent = 1.0f;    ///< Smoothed HDR exposure used by the post pass.
         float lastRenderDeltaTime = 0.016f;      ///< Last frame delta, for adaptation.
+        float lightCookieTime = 0.0f;            ///< Elapsed time driving light cookie UV scroll.
         kMat4 lastPostViewMatrix = kMat4(1.0f);       ///< Previous post-pass camera view.
         kMat4 lastPostProjectionMatrix = kMat4(1.0f); ///< Previous post-pass camera projection.
         bool hasLastPostMatrices = false;             ///< True once a post pass stored matrices.
@@ -1015,6 +1058,22 @@ namespace kemena
         uint32_t dynamicShadowFbo       = 0;    ///< FBO for the dynamic-caster-only shadow map.
         uint32_t dynamicShadowTexArray  = 0;    ///< Depth array holding only non-static casters.
         int      dynamicShadowResolution = 0;   ///< Size of dynamicShadowTexArray.
+
+        // Local light shadows (first shadow-casting spot + first point light).
+        // One depth array holds 7 faces: layer 0 = spot map, layers 1..6 = the
+        // point light's cube faces. It sits in a texture unit above the classic
+        // 0..15 layout so it cannot collide with material/probe samplers.
+        static constexpr int kLocalShadowResolution = 1024;
+        static constexpr int kLocalShadowLayers = 7;
+        uint32_t localShadowFbo         = 0;    ///< FBO; layer re-attached per face.
+        uint32_t localShadowTexArray    = 0;    ///< Depth texture array (7 layers).
+        bool     localShadowSupported   = false;///< True when a free high texture unit exists.
+        int      localShadowTextureUnit = 16;   ///< Sampler unit for localShadowMapArray.
+        int      spotShadowLightIndex   = -1;   ///< Active spot light array index, -1 = none.
+        int      pointShadowLightIndex  = -1;   ///< Active point light array index, -1 = none.
+        kMat4    spotShadowMatrix       = kMat4(1.0f); ///< Spot light projection * view.
+        float    pointShadowFar         = 50.0f;///< Far plane used for the point cube faces.
+        uint32_t fogNoiseTex3D          = 0;    ///< Tileable 3D noise for volumetric fog.
 
         // Picking FBO
         bool enablePicking = false; ///< True when color-ID object picking is active.

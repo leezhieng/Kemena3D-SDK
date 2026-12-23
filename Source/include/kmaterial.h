@@ -33,7 +33,8 @@ namespace kemena
         VEC3,         ///< 3-component vector / colour (value.xyz).
         VEC4,         ///< 4-component vector / colour (value.xyzw).
         SAMPLER2D,    ///< 2D texture sampler (uses the texture pointer).
-        SAMPLERCUBE   ///< Cubemap sampler (uses the texture pointer).
+        SAMPLERCUBE,  ///< Cubemap sampler (uses the texture pointer).
+        SAMPLER3D     ///< 3D volume sampler (uses the texture pointer).
     };
 
     /**
@@ -270,6 +271,9 @@ namespace kemena
         /** @brief Sets a samplerCube parameter. */
         void setParamSamplerCube(const kString &name, kTexture *tex)
         { kMaterialParam p; p.type = kMaterialParamType::SAMPLERCUBE; p.texture = tex; params[name] = p; }
+        /** @brief Sets a sampler3D (volume) parameter. */
+        void setParamSampler3D(const kString &name, kTexture *tex)
+        { kMaterialParam p; p.type = kMaterialParamType::SAMPLER3D; p.texture = tex; params[name] = p; }
 
         /** @brief Whether a named parameter exists. */
         bool hasParam(const kString &name) const { return params.find(name) != params.end(); }

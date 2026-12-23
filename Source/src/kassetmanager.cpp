@@ -22,6 +22,9 @@
 #include <vector>
 #include <cstring>
 #include <cstdint>
+#include <cmath>
+#include <limits>
+#include <zlib.h>
 
 // S3TC / sRGB-S3TC tokens (from GL_EXT_texture_compression_s3tc and
 // GL_EXT_texture_sRGB). Guarded in case the GL loader doesn't expose them.
@@ -1235,5 +1238,234 @@ static bool readResourceFile(const kString &resourceName, std::vector<char> &out
                      "(tinygltf animation importer TODO)." << std::endl;
         return nullptr;
 #endif
+    }
+
+    namespace
+    {
+        inline uint16_t swap16(uint16_t v) { return (uint16_t)((v >> 8) | (v << 8)); }
+        inline uint32_t swap32(uint32_t v)
+        {
+            return ((v & 0xFFu) << 24) | ((v & 0xFF00u) << 8) |
+                   ((v & 0xFF0000u) >> 8) | ((v >> 24) & 0xFFu);
+        }
+        inline uint64_t swap64(uint64_t v)
+        {
+            return ((v & 0xFFull) << 56) | ((v & 0xFF00ull) << 40) |
+                   ((v & 0xFF0000ull) << 24) | ((v & 0xFF000000ull) << 8) |
+                   ((v & 0xFF00000000ull) >> 8) | ((v & 0xFF0000000000ull) >> 24) |
+                   ((v & 0xFF000000000000ull) >> 40) | ((v >> 56) & 0xFFull);
+        }
+        inline uint16_t rd16(const unsigned char *p, bool sw)
+        {
+            uint16_t v; std::memcpy(&v, p, 2); return sw ? swap16(v) : v;
+        }
+        inline uint32_t rd32(const unsigned char *p, bool sw)
+        {
+            uint32_t v; std::memcpy(&v, p, 4); return sw ? swap32(v) : v;
+        }
+        inline uint64_t rd64(const unsigned char *p, bool sw)
+        {
+            uint64_t v; std::memcpy(&v, p, 8); return sw ? swap64(v) : v;
+        }
+        inline float rdf32(const unsigned char *p, bool sw)
+        {
+            uint32_t v = rd32(p, sw); float f; std::memcpy(&f, &v, 4); return f;
+        }
+        inline double rdf64(const unsigned char *p, bool sw)
+        {
+            uint64_t v = rd64(p, sw); double f; std::memcpy(&f, &v, 8); return f;
+        }
+    }
+
+    kTexture3D *kAssetManager::loadTexture3D(const kString fileName, const kString textureName)
+    {
+        // Read the whole file (NIfTI-1 is a single file, optionally gzipped).
+        std::vector<unsigned char> bytes;
+        const bool gz = fileName.size() > 3 &&
+                        fileName.compare(fileName.size() - 3, 3, ".gz") == 0;
+        if (gz)
+        {
+            gzFile gf = gzopen(fileName.c_str(), "rb");
+            if (!gf)
+            {
+                std::cerr << "loadTexture3D: cannot open " << fileName << "\n";
+                return nullptr;
+            }
+            unsigned char chunk[1 << 16];
+            int n = 0;
+            while ((n = gzread(gf, chunk, sizeof(chunk))) > 0)
+                bytes.insert(bytes.end(), chunk, chunk + n);
+            gzclose(gf);
+        }
+        else
+        {
+            std::ifstream f(fileName, std::ios::binary);
+            if (!f)
+            {
+                std::cerr << "loadTexture3D: cannot open " << fileName << "\n";
+                return nullptr;
+            }
+            f.seekg(0, std::ios::end);
+            const std::streamoff size = f.tellg();
+            f.seekg(0, std::ios::beg);
+            if (size <= 0)
+                return nullptr;
+            bytes.resize((size_t)size);
+            f.read((char *)bytes.data(), size);
+        }
+        if (bytes.size() < 348)
+        {
+            std::cerr << "loadTexture3D: file too small for a NIfTI header: " << fileName << "\n";
+            return nullptr;
+        }
+        const unsigned char *h = bytes.data();
+        bool sw = false;
+        uint32_t hdrSize = rd32(h, false);
+        if (hdrSize != 348)
+        {
+            sw = true;
+            hdrSize = rd32(h, true);
+        }
+        if (hdrSize != 348)
+        {
+            std::cerr << "loadTexture3D: unsupported NIfTI header in " << fileName << "\n";
+            return nullptr;
+        }
+
+        int16_t dim[8];
+        for (int i = 0; i < 8; ++i)
+            dim[i] = (int16_t)rd16(h + 40 + i * 2, sw);
+        const int ndim = std::max(1, (int)dim[0]);
+        const int width  = (int)dim[1];
+        const int height = (int)dim[2];
+        const int depth  = (ndim >= 3) ? (int)dim[3] : 1;
+        if (width <= 0 || height <= 0 || depth <= 0)
+        {
+            std::cerr << "loadTexture3D: invalid dimensions in " << fileName << "\n";
+            return nullptr;
+        }
+        if (ndim > 4 || (ndim == 4 && dim[4] > 1))
+        {
+            std::cerr << "loadTexture3D: " << fileName
+                      << " has time frames; only the first 3D volume is loaded\n";
+        }
+
+        const int16_t datatype = (int16_t)rd16(h + 70, sw);
+        const int16_t bitpix   = (int16_t)rd16(h + 72, sw);
+        const int64_t voxOffset = (int64_t)rdf32(h + 108, sw);
+        float slope = rdf32(h + 112, sw);
+        float inter = rdf32(h + 116, sw);
+        if (slope == 0.0f)
+            slope = 1.0f;
+
+        int bpv = 0;
+        switch (datatype)
+        {
+        case 2: bpv = 1; break;    // uint8
+        case 4: bpv = 2; break;    // int16
+        case 8: bpv = 4; break;    // int32
+        case 16: bpv = 4; break;   // float32
+        case 64: bpv = 8; break;   // float64
+        case 256: bpv = 1; break;  // int8
+        case 512: bpv = 2; break;  // uint16
+        case 768: bpv = 4; break;  // uint32
+        case 1024: bpv = 8; break; // int64
+        case 1280: bpv = 8; break; // uint64
+        default:
+            std::cerr << "loadTexture3D: unsupported NIfTI datatype " << datatype
+                      << " in " << fileName << "\n";
+            return nullptr;
+        }
+        if (bitpix > 0 && bitpix / 8 != bpv)
+            bpv = std::max(1, bitpix / 8);
+        const size_t count = (size_t)width * (size_t)height * (size_t)depth;
+        const size_t dataStart = voxOffset >= 348 ? (size_t)voxOffset : 352;
+        if (dataStart > bytes.size() || count > (bytes.size() - dataStart) / (size_t)bpv)
+        {
+            std::cerr << "loadTexture3D: truncated voxel data in " << fileName
+                      << " (need " << count * (size_t)bpv << " bytes)\n";
+            return nullptr;
+        }
+
+        const unsigned char *vox = bytes.data() + dataStart;
+        auto readValue = [&](size_t i) -> double
+        {
+            const unsigned char *p = vox + i * (size_t)bpv;
+            double v = 0.0;
+            switch (datatype)
+            {
+            case 2:   v = (double)p[0]; break;
+            case 256: v = (double)(int8_t)p[0]; break;
+            case 4:   v = (double)(int16_t)rd16(p, sw); break;
+            case 512: v = (double)rd16(p, sw); break;
+            case 8:   v = (double)(int32_t)rd32(p, sw); break;
+            case 768: v = (double)rd32(p, sw); break;
+            case 1024: v = (double)(int64_t)rd64(p, sw); break;
+            case 1280: v = (double)rd64(p, sw); break;
+            case 16:  v = (double)rdf32(p, sw); break;
+            case 64:  v = rdf64(p, sw); break;
+            default:  v = 0.0; break;
+            }
+            return v * (double)slope + (double)inter;
+        };
+
+        double mn = std::numeric_limits<double>::max();
+        double mx = -std::numeric_limits<double>::max();
+        for (size_t i = 0; i < count; ++i)
+        {
+            const double v = readValue(i);
+            if (std::isfinite(v))
+            {
+                if (v < mn) mn = v;
+                if (v > mx) mx = v;
+            }
+        }
+        if (!(mx > mn))
+        {
+            mn = 0.0;
+            mx = 1.0;
+        }
+
+        std::vector<unsigned char> rgba(count * 4);
+        const double invRange = 1.0 / (mx - mn);
+        for (size_t i = 0; i < count; ++i)
+        {
+            double v = readValue(i);
+            if (!std::isfinite(v))
+                v = mn;
+            double n = (v - mn) * invRange;
+            if (n < 0.0) n = 0.0;
+            if (n > 1.0) n = 1.0;
+            const unsigned char c = (unsigned char)(n * 255.0 + 0.5);
+            rgba[i * 4 + 0] = c;
+            rgba[i * 4 + 1] = c;
+            rgba[i * 4 + 2] = c;
+            rgba[i * 4 + 3] = c;
+        }
+
+        kDriver *driver = kDriver::getCurrent();
+        if (!driver)
+            return nullptr;
+        const uint32_t id = driver->createTexture3D(width, height, depth,
+                                                    kTextureFormat::TEX_FORMAT_RGBA,
+                                                    rgba.data(),
+                                                    kTextureWrap::CLAMP_TO_EDGE,
+                                                    kTextureFilter::LINEAR,
+                                                    kTextureFilter::LINEAR,
+                                                    false);
+        if (id == 0)
+        {
+            std::cerr << "loadTexture3D: GPU 3D texture creation failed for " << fileName << "\n";
+            return nullptr;
+        }
+        kTexture3D *tex = new kTexture3D();
+        tex->setTextureID(id);
+        tex->setWidth(width);
+        tex->setHeight(height);
+        tex->setDepth(depth);
+        tex->setTextureName(textureName);
+        std::cout << "Loaded NIfTI volume " << fileName << " (" << width << "x" << height
+                  << "x" << depth << ")\n";
+        return tex;
     }
 }

@@ -142,6 +142,15 @@ namespace kemena
          */
         virtual kRendererType getRendererType() const { return kRendererType::RENDERER_GL; }
 
+        /**
+         * @brief Maximum number of texture image units available to shaders.
+         *
+         * The GL 3.3 minimum is 16. Newer desktop GPUs typically expose 32,
+         * which allows extra sampler slots (for example local light shadows)
+         * without colliding with the existing material/probe unit layout.
+         */
+        virtual int getMaxTextureUnits() { return 16; }
+
         // --- Frame state -----------------------------------------------------
 
         /**
@@ -501,6 +510,25 @@ namespace kemena
                                            bool generateMips = true) = 0;
 
         /**
+         * @brief Creates a 3D (volume) texture from a tight RGB/RGBA8 block.
+         *
+         * Default implementation returns 0 so backends without 3D texture
+         * support keep compiling; OpenGL overrides it. Intended for MRI scans
+         * and procedural fog/volume data (sampler3D).
+         */
+        virtual uint32_t createTexture3D(int width, int height, int depth,
+                                         kTextureFormat format, const void *data,
+                                         kTextureWrap wrap = kTextureWrap::CLAMP_TO_EDGE,
+                                         kTextureFilter minFilter = kTextureFilter::LINEAR,
+                                         kTextureFilter magFilter = kTextureFilter::LINEAR,
+                                         bool generateMips = false)
+        {
+            (void)width; (void)height; (void)depth; (void)format; (void)data;
+            (void)wrap; (void)minFilter; (void)magFilter; (void)generateMips;
+            return 0;
+        }
+
+        /**
          * @brief Uploads pixel data to a specific mip level of a 2D texture.
          *
          * Used for DDS / manual mip-chain loading.  The texture must already
@@ -641,6 +669,12 @@ namespace kemena
          */
         virtual void bindTextureCube(int unit, uint32_t id) = 0;
 
+        /** @brief Binds a 3D texture (GL_TEXTURE_3D, sampler3D) to a unit. */
+        virtual void bindTexture3D(int unit, uint32_t id)
+        {
+            (void)unit; (void)id;
+        }
+
         /** @brief Unbinds any 2D texture from the given unit. */
         virtual void unbindTexture2D(int unit) = 0;
 
@@ -649,6 +683,12 @@ namespace kemena
 
         /** @brief Unbinds any cube-map texture from the given unit. */
         virtual void unbindTextureCube(int unit) = 0;
+
+        /** @brief Unbinds any 3D texture from a texture unit. */
+        virtual void unbindTexture3D(int unit)
+        {
+            (void)unit;
+        }
 
         /**
          * @brief Generates a full mipmap chain for the given 2D texture.

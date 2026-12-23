@@ -117,6 +117,7 @@ namespace kemena
             case kScriptNodeType::IsCinematicPlaying: return "Is Cinematic Playing";
             case kScriptNodeType::SetCinematicSpeed:  return "Set Cinematic Speed";
             case kScriptNodeType::GetCinematicSpeed:  return "Get Cinematic Speed";
+            case kScriptNodeType::SetCursor:          return "Set Cursor";
             default:                                return "Node";
         }
     }
@@ -711,6 +712,12 @@ namespace kemena
 
             case kScriptNodeType::GetCinematicSpeed:
                 out("Speed", kScriptPinType::Float);
+                break;
+
+            case kScriptNodeType::SetCursor:
+                in("", kScriptPinType::Exec);
+                in("Name", kScriptPinType::String);
+                out("", kScriptPinType::Exec);
                 break;
 
             case kScriptNodeType::Anchor:
@@ -1523,6 +1530,8 @@ namespace kemena
                         return "setCinematicTime(" + emitNamedInput(n, "Time") + ");";
                     case kScriptNodeType::SetCinematicSpeed:
                         return "setCinematicSpeed(" + emitNamedInput(n, "Speed") + ");";
+                    case kScriptNodeType::SetCursor:
+                        return "setCursor(" + emitNamedInput(n, "Name") + ");";
                     case kScriptNodeType::SetMasterVolume:
                         return "setMasterVolume(" + emitNamedInput(n, "Volume") + ");";
                     case kScriptNodeType::SetListenerPosition:

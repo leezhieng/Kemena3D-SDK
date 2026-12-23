@@ -170,6 +170,9 @@ target_include_directories(Kemena3DSDK
         ${CMAKE_CURRENT_SOURCE_DIR}/Dependencies/glew/include
         ${CMAKE_CURRENT_SOURCE_DIR}/Dependencies/assimp/include
         ${CMAKE_CURRENT_SOURCE_DIR}/Dependencies/assimp/build_$<CONFIG>/include
+        # zlib is vendored inside Assimp and linked for NIfTI .nii.gz MRI volumes.
+        ${CMAKE_CURRENT_SOURCE_DIR}/Dependencies/assimp/contrib/zlib
+        ${CMAKE_CURRENT_SOURCE_DIR}/Dependencies/assimp/build_$<CONFIG>/contrib/zlib
         ${CMAKE_CURRENT_SOURCE_DIR}/Dependencies/tinygltf
         ${CMAKE_CURRENT_SOURCE_DIR}/Dependencies/glm
         ${CMAKE_CURRENT_SOURCE_DIR}/Dependencies/stb

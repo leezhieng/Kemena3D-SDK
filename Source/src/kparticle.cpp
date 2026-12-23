@@ -3,6 +3,7 @@
 #include "kassetmanager.h"
 #include "kfilesystem.h"
 #include "kmesh.h"
+#include "kaudiomanager.h"
 
 #include <algorithm>
 #include <cmath>
@@ -74,6 +75,7 @@ uniform int   uUseTexture;
 uniform int   uSoftCircle;
 uniform int   uSpriteCols;
 uniform int   uSpriteRows;
+uniform vec4  uSpriteCrop;
 
 out vec4 fragColor;
 
@@ -87,7 +89,12 @@ void main()
         float frame = floor(vFrame + 0.5);
         float col = mod(frame, cols);
         float row = floor(frame / cols);
-        vec2 uv = (vTexCoord + vec2(col, row)) / vec2(cols, rows);
+        vec2 frameUv = (vTexCoord + vec2(col, row)) / vec2(cols, rows);
+        // Optional crop rectangle (u0, v0, u1, v1) selecting a sub-region of
+        // the texture as the sprite sheet. Defaults to the whole texture.
+        vec2 cropMin = uSpriteCrop.xy;
+        vec2 cropSize = max(uSpriteCrop.zw - uSpriteCrop.xy, vec2(0.00001));
+        vec2 uv = cropMin + frameUv * cropSize;
         tex = texture(uTexture, uv);
     }
     else if (uSoftCircle == 1)
@@ -329,6 +336,8 @@ void main()
         j["sprite_fps"] = spriteFps;
         j["sprite_animate"] = spriteAnimate;
         j["sprite_random_frame"] = spriteRandomFrame;
+        j["sprite_crop_enabled"] = spriteCropEnabled;
+        j["sprite_crop"] = vec4Json(spriteCropRect);
         j["mesh_uuid"] = meshUuid;
         j["mesh_path"] = meshPath;
         j["material_uuid"] = materialUuid;
@@ -336,6 +345,13 @@ void main()
         j["trail_width"] = trailWidth;
         j["trail_time"] = trailTime;
         j["trail_segments"] = trailSegments;
+
+        j["audio_uuid"]   = audioUuid;
+        j["audio_file"]   = audioFile;
+        j["audio_volume"] = audioVolume;
+        j["audio_loop"]   = audioLoop;
+        j["audio_fade_in"]  = audioFadeIn;
+        j["audio_fade_out"] = audioFadeOut;
         return j;
     }
 
@@ -447,6 +463,9 @@ void main()
         spriteFps = j.value("sprite_fps", spriteFps);
         spriteAnimate = j.value("sprite_animate", spriteAnimate);
         spriteRandomFrame = j.value("sprite_random_frame", spriteRandomFrame);
+        spriteCropEnabled = j.value("sprite_crop_enabled", spriteCropEnabled);
+        if (j.contains("sprite_crop"))
+            spriteCropRect = jsonVec4(j["sprite_crop"], spriteCropRect);
         meshUuid = j.value("mesh_uuid", meshUuid);
         meshPath = j.value("mesh_path", meshPath);
         materialUuid = j.value("material_uuid", materialUuid);
@@ -454,6 +473,13 @@ void main()
         trailWidth = j.value("trail_width", trailWidth);
         trailTime = j.value("trail_time", trailTime);
         trailSegments = j.value("trail_segments", trailSegments);
+
+        audioUuid    = j.value("audio_uuid", audioUuid);
+        audioFile    = j.value("audio_file", audioFile);
+        audioVolume  = j.value("audio_volume", audioVolume);
+        audioLoop    = j.value("audio_loop", audioLoop);
+        audioFadeIn  = j.value("audio_fade_in", audioFadeIn);
+        audioFadeOut = j.value("audio_fade_out", audioFadeOut);
     }
 
     namespace
@@ -477,6 +503,153 @@ void main()
     kParticleManager::~kParticleManager()
     {
         destroy();
+    }
+
+    void kParticleManager::setAudioManager(kAudioManager *manager)
+    {
+        if (audioManager == manager)
+            return;
+        // Release clips loaded through the previous manager before switching.
+        releaseAllAudio();
+        audioManager = manager;
+    }
+
+    // -------------------------------------------------------------------------
+    // Emitter audio
+    // -------------------------------------------------------------------------
+
+    void kParticleManager::startEmitterAudio(Emitter &emitter)
+    {
+        if (!audioManager)
+            return;
+
+        auto audioExists = [](const kString &p) -> bool
+        {
+            if (p.empty())
+                return false;
+            std::error_code ec;
+            if (std::filesystem::exists(p, ec))
+                return true;
+            return kFileSystem::fileExists(p);
+        };
+
+        kString audioPath = emitter.desc.audioFile;
+        // The stored path may be an absolute editor path that no longer exists
+        // on the runtime machine; fall back to the asset UUID under
+        // Library/ImportedAssets.
+        if (!audioExists(audioPath) && !emitter.desc.audioUuid.empty())
+        {
+            static const char *kExts[] = { ".wav", ".ogg", ".mp3", ".flac" };
+            for (const char *ext : kExts)
+            {
+                kString rel = kString("Library/ImportedAssets/") + emitter.desc.audioUuid + ext;
+                kString resolved = resolveAssetPath(rel);
+                if (audioExists(resolved))
+                {
+                    audioPath = resolved;
+                    break;
+                }
+                if (audioExists(rel))
+                {
+                    audioPath = rel;
+                    break;
+                }
+            }
+        }
+        if (audioPath.empty())
+            return;
+
+        // Release the previous clip (fade out when configured, otherwise stop).
+        if (emitter.audioClip)
+            stopEmitterAudio(emitter, true);
+
+        kAudio *clip = audioManager->loadAudio(audioPath);
+        if (!clip)
+            return;
+
+        clip->setLooping(emitter.desc.audioLoop);
+        clip->setVolume(emitter.desc.audioVolume);
+        // Emitters are triggered as a general sound effect; 2-D playback keeps
+        // the effect audible regardless of listener position.
+        clip->setSpatialization(false);
+
+        if (emitter.desc.audioFadeIn > 0.0f)
+            clip->fadeIn(emitter.desc.audioFadeIn, emitter.desc.audioVolume);
+        else
+            clip->play();
+
+        emitter.audioClip = clip;
+    }
+
+    void kParticleManager::stopEmitterAudio(Emitter &emitter, bool fade)
+    {
+        if (!emitter.audioClip)
+            return;
+
+        kAudio *clip = emitter.audioClip;
+        emitter.audioClip = nullptr;
+
+        if (!audioManager)
+            return;
+
+        if (fade && emitter.desc.audioFadeOut > 0.0f && clip->isPlaying())
+        {
+            clip->fadeOut(emitter.desc.audioFadeOut, /*stopWhenDone*/ true);
+            retiredAudio.push_back(clip);
+        }
+        else
+        {
+            clip->stop();
+            audioManager->unloadAudio(clip);
+        }
+    }
+
+    void kParticleManager::cleanupRetiredAudio()
+    {
+        if (retiredAudio.empty())
+            return;
+        for (size_t i = 0; i < retiredAudio.size();)
+        {
+            kAudio *clip = retiredAudio[i];
+            if (!clip || !clip->isPlaying())
+            {
+                if (clip && audioManager)
+                    audioManager->unloadAudio(clip);
+                retiredAudio.erase(retiredAudio.begin() + (ptrdiff_t)i);
+            }
+            else
+            {
+                ++i;
+            }
+        }
+    }
+
+    void kParticleManager::releaseAllAudio()
+    {
+        for (Emitter &emitter : emitters)
+        {
+            if (emitter.audioClip)
+            {
+                if (audioManager)
+                {
+                    emitter.audioClip->stop();
+                    audioManager->unloadAudio(emitter.audioClip);
+                }
+                emitter.audioClip = nullptr;
+            }
+        }
+        if (audioManager)
+        {
+            for (kAudio *clip : retiredAudio)
+            {
+                if (clip)
+                {
+                    clip->stop();
+                    audioManager->unloadAudio(clip);
+                }
+            }
+        }
+        retiredAudio.clear();
     }
 
     bool kParticleManager::init()
@@ -551,6 +724,7 @@ void main()
 
     void kParticleManager::destroy()
     {
+        releaseAllAudio();
         emitters.clear();
 
         kDriver *driver = kDriver::getCurrent();
@@ -813,7 +987,8 @@ void main()
     }
 
     void kParticleManager::addEmitter(const kParticle &particle, const kVec3 &worldPosition,
-                                      const kQuat &worldRotation, const kVec3 &worldScale)
+                                      const kQuat &worldRotation, const kVec3 &worldScale,
+                                      bool emitting)
     {
         Emitter e;
         e.desc = particle;
@@ -839,28 +1014,41 @@ void main()
         e.age = 0.0f;
         e.emissionAccum = 0.0f;
         e.burstFired.assign(particle.bursts.size(), false);
+        e.emitting = emitting;
         e.finished = false;
         e.started = true;
-        if (particle.preEmitCount > 0 && particle.maxParticles > 0)
-            spawnParticle(e, std::min(particle.preEmitCount, particle.maxParticles));
-
-        if (prewarm > 0.0f)
+        // Pre-emit and pre-warm spawn particles, so they only run while the
+        // emitter is allowed to emit (an inactive object starts with none).
+        if (e.emitting)
         {
-            const float step = 1.0f / 60.0f;
-            float remaining = prewarm;
-            while (remaining > 1e-4f)
+            if (particle.preEmitCount > 0 && particle.maxParticles > 0)
+                spawnParticle(e, std::min(particle.preEmitCount, particle.maxParticles));
+
+            if (prewarm > 0.0f)
             {
-                const float dt = std::min(step, remaining);
-                simulateEmitter(e, dt);
-                remaining -= dt;
+                const float step = 1.0f / 60.0f;
+                float remaining = prewarm;
+                while (remaining > 1e-4f)
+                {
+                    const float dt = std::min(step, remaining);
+                    simulateEmitter(e, dt);
+                    remaining -= dt;
+                }
             }
         }
 
         emitters.push_back(std::move(e));
+        if (emitters.back().emitting)
+            startEmitterAudio(emitters.back());
     }
 
     void kParticleManager::removeEmitter(const kString &uuid)
     {
+        for (Emitter &e : emitters)
+        {
+            if (e.desc.uuid == uuid)
+                stopEmitterAudio(e, true);
+        }
         emitters.erase(
             std::remove_if(emitters.begin(), emitters.end(),
                 [&uuid](const Emitter &e) { return e.desc.uuid == uuid; }),
@@ -869,33 +1057,66 @@ void main()
 
     void kParticleManager::clear()
     {
+        for (Emitter &e : emitters)
+            stopEmitterAudio(e, true);
         emitters.clear();
+        cleanupRetiredAudio();
+    }
+
+    void kParticleManager::setPaused(bool pause)
+    {
+        if (paused == pause)
+            return;
+        paused = pause;
+        for (Emitter &e : emitters)
+        {
+            if (!e.audioClip)
+                continue;
+            if (paused)
+            {
+                if (e.audioClip->isPlaying())
+                    e.audioClip->pause();
+            }
+            else if (e.audioClip->isPaused())
+            {
+                e.audioClip->resume();
+            }
+        }
     }
 
     void kParticleManager::restart()
     {
+        cleanupRetiredAudio();
         for (Emitter &e : emitters)
         {
+            // Re-trigger the emitter's sound effect from the start of the cycle.
+            stopEmitterAudio(e, false);
             e.particles.clear();
             e.age = 0.0f;
             e.emissionAccum = 0.0f;
             e.burstFired.assign(e.desc.bursts.size(), false);
             e.finished = false;
             e.started = true;
-            if (e.desc.preEmitCount > 0 && e.desc.maxParticles > 0)
-                spawnParticle(e, std::min(e.desc.preEmitCount, e.desc.maxParticles));
-
-            if (e.desc.prewarm > 0.0f)
+            if (e.emitting)
             {
-                const float step = 1.0f / 60.0f;
-                float remaining = e.desc.prewarm;
-                while (remaining > 1e-4f)
+                if (e.desc.preEmitCount > 0 && e.desc.maxParticles > 0)
+                    spawnParticle(e, std::min(e.desc.preEmitCount, e.desc.maxParticles));
+
+                if (e.desc.prewarm > 0.0f)
                 {
-                    const float dt = std::min(step, remaining);
-                    simulateEmitter(e, dt);
-                    remaining -= dt;
+                    const float step = 1.0f / 60.0f;
+                    float remaining = e.desc.prewarm;
+                    while (remaining > 1e-4f)
+                    {
+                        const float dt = std::min(step, remaining);
+                        simulateEmitter(e, dt);
+                        remaining -= dt;
+                    }
                 }
             }
+
+            if (e.desc.isActive && e.emitting)
+                startEmitterAudio(e);
         }
     }
 
@@ -917,6 +1138,41 @@ void main()
                 return;
             }
         }
+    }
+
+    void kParticleManager::setEmitterEmitting(const kString &uuid, bool emitting)
+    {
+        for (Emitter &e : emitters)
+        {
+            if (e.desc.uuid != uuid)
+                continue;
+            if (e.emitting == emitting)
+                break;
+            e.emitting = emitting;
+            if (!emitting)
+            {
+                // No new particles; the live ones keep running until their
+                // lifetime ends. Fade out a looping emitter sound.
+                e.emissionAccum = 0.0f;
+                stopEmitterAudio(e, true);
+            }
+            else
+            {
+                // Resume spawning from the current cycle position.
+                e.finished = false;
+                if (e.desc.isActive)
+                    startEmitterAudio(e);
+            }
+            break;
+        }
+    }
+
+    bool kParticleManager::isEmitterEmitting(const kString &uuid) const
+    {
+        for (const Emitter &e : emitters)
+            if (e.desc.uuid == uuid)
+                return e.emitting;
+        return false;
     }
 
     void kParticleManager::setEmitterPosition(const kString &uuid, const kVec3 &worldPosition)
@@ -1196,7 +1452,11 @@ void main()
         emitter.lastWorldMatrix = emitter.worldMatrix;
 
         // --- Emitter clock / looping -----------------------------------------
-        emitter.age += dt;
+        // While emission is disabled (object inactive) the emitter clock is
+        // paused, so re-activating the object resumes the effect where it left
+        // off (and a one-shot effect does not silently expire while inactive).
+        if (emitter.emitting)
+            emitter.age += dt;
         const float cycle = desc.duration > 0.0f
                             ? desc.duration
                             : (desc.forever ? 0.0f : (desc.endTime > desc.startTime ? desc.endTime : 0.0f));
@@ -1204,10 +1464,14 @@ void main()
         {
             emitter.age = std::fmod(emitter.age, cycle);
             std::fill(emitter.burstFired.begin(), emitter.burstFired.end(), false);
+            // A looping emitter restarts its cycle: replay its sound effect when
+            // the clip itself is not already looping.
+            if (desc.isActive && emitter.emitting && !desc.audioLoop)
+                startEmitterAudio(emitter);
         }
 
         const bool withinCycle = !(cycle > 0.0f && !desc.looping && emitter.age >= cycle);
-        const bool emissionAllowed = withinCycle && emitter.age >= desc.startTime &&
+        const bool emissionAllowed = emitter.emitting && withinCycle && emitter.age >= desc.startTime &&
                                      (desc.forever || desc.endTime <= desc.startTime || emitter.age < desc.endTime);
 
         if (emissionAllowed && desc.emissionRate > 0.0f && desc.maxParticles > 0)
@@ -1221,7 +1485,7 @@ void main()
                 spawnParticle(emitter, toSpawn);
         }
 
-        if (withinCycle && desc.maxParticles > 0)
+        if (emitter.emitting && withinCycle && desc.maxParticles > 0)
         {
             for (size_t i = 0; i < desc.bursts.size() && i < emitter.burstFired.size(); ++i)
             {
@@ -1343,6 +1607,10 @@ void main()
 
     void kParticleManager::update(float dt)
     {
+        // Retired audio clips finish fading on miniaudio's thread; reclaim them
+        // once they stop playing.
+        cleanupRetiredAudio();
+
         if (!initialized || paused)
             return;
         if (dt <= 0.0f)
@@ -1426,6 +1694,19 @@ void main()
         driver->setUniformInt(billboardShader, "uSoftCircle", tex ? 0 : 1);
         driver->setUniformInt(billboardShader, "uSpriteCols", std::max(1, desc.spriteColumns));
         driver->setUniformInt(billboardShader, "uSpriteRows", std::max(1, desc.spriteRows));
+        kVec4 spriteCrop(0.0f, 0.0f, 1.0f, 1.0f);
+        if (desc.spriteCropEnabled)
+        {
+            float u0 = glm::clamp(desc.spriteCropRect.x, 0.0f, 1.0f);
+            float v0 = glm::clamp(desc.spriteCropRect.y, 0.0f, 1.0f);
+            float u1 = glm::clamp(desc.spriteCropRect.z, 0.0f, 1.0f);
+            float v1 = glm::clamp(desc.spriteCropRect.w, 0.0f, 1.0f);
+            if (u1 < u0) std::swap(u0, u1);
+            if (v1 < v0) std::swap(v0, v1);
+            if (u1 - u0 > 0.0001f && v1 - v0 > 0.0001f)
+                spriteCrop = kVec4(u0, v0, u1, v1);
+        }
+        driver->setUniformVec4(billboardShader, "uSpriteCrop", spriteCrop);
         driver->setUniformInt(billboardShader, "uTexture", 0);
         if (tex)
             driver->bindTexture2D(0, tex);

@@ -108,13 +108,38 @@ namespace kemena
          */
         kAudio *loadAudio(const kString &filePath);
 
-        /**
-         * @brief Stops and destroys a previously loaded kAudio.
-         * @param audio Pointer returned by loadAudio().
-         */
-        void unloadAudio(kAudio *audio);
+       /**
+        * @brief Stops and destroys a previously loaded kAudio.
+        * @param audio Pointer returned by loadAudio().
+        */
+       void unloadAudio(kAudio *audio);
 
-    protected:
+       // --- Fades / cross-fades ---------------------------------------------
+
+       /**
+        * @brief Cross-fades from @p from to a newly loaded clip.
+        *
+        * The outgoing clip fades to silence over @p durationSeconds and stops
+        * automatically at the end of the fade; the incoming clip starts at zero
+        * gain and ramps up to unity over the same duration.  The outgoing clip
+        * remains owned by this manager — unload it with unloadAudio() once it
+        * has finished fading (isPlaying() returns false), or let shutdown() do
+        * it.  With a duration of 0 the switch is instant.
+        *
+        * @param from            Clip to fade out (may be nullptr for a plain fade-in).
+        * @param targetFile      Path to the audio file to fade in.
+        * @param durationSeconds Cross-fade length in seconds.
+        * @return The new clip (owned by this manager), or nullptr on failure.
+        */
+       kAudio *crossFade(kAudio *from, const kString &targetFile, float durationSeconds);
+
+       /**
+        * @brief Fades every managed clip out and stops it.
+        * @param durationSeconds Fade length in seconds (0 = immediate stop).
+        */
+       void stopAllWithFade(float durationSeconds);
+
+   protected:
     private:
         struct Impl;
         Impl *m_impl;

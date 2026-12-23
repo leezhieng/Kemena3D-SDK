@@ -86,6 +86,31 @@ namespace kemena
         kString textureName;         ///< GLSL sampler uniform name.
         kTextureType type = kTextureType::TEX_TYPE_2D; ///< Texture dimensionality.
     };
+
+    /**
+     * @brief 3D (volume) texture, e.g. MRI scans or procedural fog noise.
+     *
+     * The payload is held on the GPU; the project volume cache keeps these
+     * objects alive. Dimensions are in voxels.
+     */
+    class KEMENA3D_API kTexture3D : public kTexture
+    {
+    public:
+        kTexture3D() { setType(kTextureType::TEX_TYPE_3D); }
+        virtual ~kTexture3D() = default;
+
+        void setWidth(int w) { width = w; }
+        int getWidth() const { return width; }
+        void setHeight(int h) { height = h; }
+        int getHeight() const { return height; }
+        void setDepth(int d) { depth = d; }
+        int getDepth() const { return depth; }
+
+    private:
+        int width = 0;
+        int height = 0;
+        int depth = 0;
+    };
 }
 
 #endif // KTEXTURE_H
