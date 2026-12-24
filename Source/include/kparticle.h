@@ -15,6 +15,7 @@
 #include <string>
 #include <random>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace kemena
 {
@@ -282,6 +283,30 @@ namespace kemena
 
         /** @brief True while the emitter is allowed to spawn new particles. */
         bool isEmitterEmitting(const kString &uuid) const;
+
+        /** @brief True when a descriptor with @p uuid is already registered. */
+        bool hasEmitter(const kString &uuid) const;
+
+        /**
+         * @brief Refreshes a registered emitter's descriptor from its live one.
+         *
+         * Emitters store a copy of the kParticle descriptor at registration, so
+         * without this the runtime would keep the values captured at start-up.
+         * Called every frame with the owning object's descriptor so animated or
+         * scripted parameters (IsActive, emission rate, lifetime, size, ...)
+         * take effect while the emitter is already running.
+         */
+        void syncEmitterDesc(const kString &uuid, const kParticle &particle);
+
+        /**
+         * @brief Removes every registered emitter whose uuid is not in @p keepUuids.
+         *
+         * Called by the world once per frame with the uuids of the descriptors
+         * that still exist on scene objects, so emitters belonging to removed or
+         * replaced descriptors (saved .particle reload, deleted object, cleared
+         * particle list) stop simulating instead of lingering as ghost effects.
+         */
+        void pruneEmitters(const std::unordered_set<kString> &keepUuids);
 
         /** @brief Simulates every emitter from scratch (pre-warm included). */
         void restart();

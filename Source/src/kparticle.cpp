@@ -1158,8 +1158,27 @@ void main()
             }
             else
             {
-                // Resume spawning from the current cycle position.
+                // Resume spawning from the current cycle position. An emitter
+                // that has never run (registered inactive, e.g. enabled later by
+                // a script or a cinematic track) starts its cycle from scratch
+                // so pre-emit and pre-warm still apply.
                 e.finished = false;
+                if (e.age <= 0.0f && e.particles.empty())
+                {
+                    if (e.desc.preEmitCount > 0 && e.desc.maxParticles > 0)
+                        spawnParticle(e, std::min(e.desc.preEmitCount, e.desc.maxParticles));
+                    if (e.desc.prewarm > 0.0f)
+                    {
+                        const float step = 1.0f / 60.0f;
+                        float remaining = e.desc.prewarm;
+                        while (remaining > 1e-4f)
+                        {
+                            const float dt = std::min(step, remaining);
+                            simulateEmitter(e, dt);
+                            remaining -= dt;
+                        }
+                    }
+                }
                 if (e.desc.isActive)
                     startEmitterAudio(e);
             }
@@ -1173,6 +1192,46 @@ void main()
             if (e.desc.uuid == uuid)
                 return e.emitting;
         return false;
+    }
+
+    bool kParticleManager::hasEmitter(const kString &uuid) const
+    {
+        for (const Emitter &e : emitters)
+            if (e.desc.uuid == uuid)
+                return true;
+        return false;
+    }
+
+    void kParticleManager::syncEmitterDesc(const kString &uuid, const kParticle &particle)
+    {
+        for (Emitter &e : emitters)
+        {
+            if (e.desc.uuid != uuid)
+                continue;
+
+            // Keep the live emitter in sync with the descriptor without
+            // resetting its runtime state (age, alive particles, audio).
+            e.desc = particle;
+            if (e.burstFired.size() != particle.bursts.size())
+                e.burstFired.resize(particle.bursts.size(), false);
+            return;
+        }
+    }
+
+    void kParticleManager::pruneEmitters(const std::unordered_set<kString> &keepUuids)
+    {
+        if (emitters.empty())
+            return;
+
+        // Collect first: removeEmitter() mutates the emitter vector.
+        std::vector<kString> stale;
+        for (const Emitter &e : emitters)
+        {
+            if (keepUuids.find(e.desc.uuid) == keepUuids.end())
+                stale.push_back(e.desc.uuid);
+        }
+        for (const kString &uuid : stale)
+            removeEmitter(uuid);
     }
 
     void kParticleManager::setEmitterPosition(const kString &uuid, const kVec3 &worldPosition)

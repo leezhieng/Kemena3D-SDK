@@ -899,19 +899,21 @@ namespace kemena
         pm->setAudioManager(getAudioManager());
 
         // Register every particle descriptor from every object in every scene.
-        // An inactive object's emitter is still registered (so re-activating the
-        // object at runtime starts it) but begins with emission disabled: it
-        // spawns nothing until the object is active again.
+        // Descriptors that start inactive (or sit on an inactive object) are
+        // registered too, with emission disabled: the emitter is already live,
+        // so a script, cinematic track or re-activated object that switches the
+        // particle on has something to enable instead of having been skipped at
+        // start-up. updateParticles() drives the real emitting flag every frame.
         for (kObject *obj : collectAllObjects())
         {
             refreshParticleObjectTransforms(obj);
             const bool objectActive = obj->getActive();
             for (kParticle &pdesc : obj->getParticles())
             {
-                if (!pdesc.isActive)
+                if (pm->hasEmitter(pdesc.uuid))
                     continue;
                 pm->addEmitter(pdesc, obj->getGlobalPosition(), obj->getGlobalRotation(),
-                               obj->getGlobalScale(), objectActive);
+                               obj->getGlobalScale(), objectActive && pdesc.isActive);
             }
         }
 
@@ -926,17 +928,40 @@ namespace kemena
         // Update emitter transforms from their owning objects before stepping.
         // The object's Active flag drives emission: an inactive object stops
         // spawning new particles while the live ones finish their lifetime.
+        std::unordered_set<kString> liveEmitterUuids;
         for (kObject *obj : collectAllObjects())
         {
             refreshParticleObjectTransforms(obj);
             const bool objectActive = obj->getActive();
             for (kParticle &pdesc : obj->getParticles())
             {
+                liveEmitterUuids.insert(pdesc.uuid);
+
+                // Descriptors can appear or change while the world runs (new
+                // objects, scripts, cinematic tracks): register lazily so
+                // enabling a particle at runtime actually spawns.
+                if (pdesc.isActive && !particleManager->hasEmitter(pdesc.uuid))
+                {
+                    particleManager->addEmitter(pdesc, obj->getGlobalPosition(),
+                                                obj->getGlobalRotation(),
+                                                obj->getGlobalScale(), objectActive);
+                    continue;
+                }
+                // Push the live descriptor into the emitter copy so animated /
+                // scripted parameters (IsActive, emission rate, lifetime, size,
+                // ...) take effect while the emitter is already running.
+                particleManager->syncEmitterDesc(pdesc.uuid, pdesc);
                 particleManager->setEmitterTransform(pdesc.uuid, obj->getGlobalPosition(),
                                                      obj->getGlobalRotation(), obj->getGlobalScale());
                 particleManager->setEmitterEmitting(pdesc.uuid, objectActive && pdesc.isActive);
             }
         }
+
+        // Drop emitters whose descriptor no longer exists on any object (a
+        // .particle reload replaces the descriptors, an object was deleted, or
+        // its particle list was cleared). Without this the old emitter kept
+        // simulating next to the freshly registered one, duplicating the effect.
+        particleManager->pruneEmitters(liveEmitterUuids);
 
         particleManager->update(deltaTime);
     }

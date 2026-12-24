@@ -13,6 +13,8 @@
 #include "kcharactercontroller.h"
 #include "kworld.h"
 #include "kcamera.h"
+#include "klight.h"
+#include "kdecal.h"
 #include "kcursor.h"
 #include "kfilesystem.h"
 
@@ -20,6 +22,7 @@
 
 #include <new>
 #include <cstdio>
+#include <cstdlib>
 #include <cmath>
 #include <exception>
 #include <fstream>
@@ -459,7 +462,8 @@ namespace kemena
         enum class kCinematicProperty
         {
             Position = 0, Rotation, Scale, LookAt,
-            UiX, UiY, UiScale, UiRotation, UiOpacity, UiFrame
+            UiX, UiY, UiScale, UiRotation, UiOpacity, UiFrame,
+            ObjectProperty ///< Any object/component variable (see propertyPath).
         };
 
         bool cinematicPropertyIsUi(kCinematicProperty p)
@@ -488,6 +492,7 @@ namespace kemena
         {
             std::string                     objectUuid;
             kCinematicProperty              property = kCinematicProperty::Position;
+            std::string                     propertyPath; ///< ObjectProperty: canonical variable path.
             int                             widgetId = -1; ///< UI track: target widget id.
             std::vector<kCinematicKeyframe> keyframes;
         };
@@ -958,6 +963,189 @@ namespace kemena
         // Track application
         // -------------------------------------------------------------------
 
+        bool cinematicSplitPropertyPath(const std::string &path, std::string &group,
+                                        int &index, std::string &field)
+        {
+            const size_t dot = path.find('.');
+            if (dot == std::string::npos) return false;
+            const std::string lhs = path.substr(0, dot);
+            field = path.substr(dot + 1);
+            index = -1;
+            const size_t lb = lhs.find('[');
+            if (lb != std::string::npos)
+            {
+                const size_t rb = lhs.find(']', lb);
+                if (rb == std::string::npos) return false;
+                index = std::atoi(lhs.substr(lb + 1, rb - lb - 1).c_str());
+                group = lhs.substr(0, lb);
+                return true;
+            }
+            group = lhs;
+            return true;
+        }
+
+        /** @brief Applies a sampled value to an arbitrary object/component variable. */
+        void cinematicApplyObjectProperty(kObject *obj, const std::string &path, const kVec3 &v)
+        {
+            if (!obj) return;
+
+            if (path == "Position") { obj->setPositionForced(v); return; }
+            if (path == "Rotation")
+            {
+                const float d2r = 3.14159265358979f / 180.0f;
+                obj->setRotationForced(kQuat(kVec3(v.x * d2r, v.y * d2r, v.z * d2r)));
+                return;
+            }
+            if (path == "Scale") { obj->setScaleForced(v); return; }
+            if (path == "LookAt")
+            {
+                if (obj->getType() == NODE_TYPE_CAMERA)
+                    static_cast<kCamera *>(obj)->setLookAt(v);
+                return;
+            }
+
+            std::string group, field;
+            int idx = -1;
+            if (!cinematicSplitPropertyPath(path, group, idx, field)) return;
+            const bool b = v.x >= 0.5f;
+
+            if (group == "Object")
+            {
+                if (field == "Active") obj->setActive(b);
+                return;
+            }
+
+            if (group == "Camera" && obj->getType() == NODE_TYPE_CAMERA)
+            {
+                kCamera *cam = static_cast<kCamera *>(obj);
+                if (field == "FOV")              cam->setFOV(v.x);
+                else if (field == "NearClip")    cam->setNearClip(v.x);
+                else if (field == "FarClip")     cam->setFarClip(v.x);
+                else if (field == "AspectRatio") cam->setAspectRatio(v.x);
+                return;
+            }
+
+            if (group == "Light" && obj->getType() == NODE_TYPE_LIGHT)
+            {
+                kLight *light = static_cast<kLight *>(obj);
+                if (field == "Power")               light->setPower(v.x);
+                else if (field == "DiffuseColor")   light->setDiffuseColor(v);
+                else if (field == "SpecularColor")  light->setSpecularColor(v);
+                else if (field == "Direction")      light->setDirection(v);
+                else if (field == "CutOff")         light->setCutOff(v.x);
+                else if (field == "OuterCutOff")    light->setOuterCutOff(v.x);
+                else if (field == "Distance")       light->setDistance(v.x);
+                else if (field == "Constant")       light->setConstant(v.x);
+                else if (field == "Linear")         light->setLinear(v.x);
+                else if (field == "Quadratic")      light->setQuadratic(v.x);
+                else if (field == "CastShadows")    light->setCastShadows(b);
+                else if (field == "ShadowDistance") light->setShadowDistance(v.x);
+                else if (field == "TextureScale")   light->setLightTextureScale(v.x);
+                else if (field == "TextureScrollSpeed") light->setLightTextureScrollSpeed(v.x);
+                else if (field == "TextureColored") light->setLightTextureColored(b);
+                return;
+            }
+
+            if (group == "Mesh" && obj->getType() == NODE_TYPE_MESH)
+            {
+                kMesh *mesh = static_cast<kMesh *>(obj);
+                if (field == "CastShadow")         mesh->setCastShadow(b);
+                else if (field == "ReceiveShadow") mesh->setReceiveShadow(b);
+                else if (field == "Visible")       mesh->setVisible(b);
+                return;
+            }
+
+            if (group == "Decal" && obj->getType() == NODE_TYPE_DECAL)
+            {
+                kDecal *decal = static_cast<kDecal *>(obj);
+                if (field == "SurfaceOffset")       decal->setSurfaceOffset(v.x);
+                else if (field == "FadeByDistance") decal->setFadeByDistance(b);
+                return;
+            }
+
+            if (group == "AudioSource")
+            {
+                auto &sources = obj->getAudioSources();
+                if (idx < 0 || idx >= (int)sources.size()) return;
+                kAudioSource &a = sources[idx];
+                if (field == "Volume")           a.volume = v.x;
+                else if (field == "Pitch")       a.pitch = v.x;
+                else if (field == "MinDistance") a.minDistance = v.x;
+                else if (field == "MaxDistance") a.maxDistance = v.x;
+                else if (field == "FadeIn")      a.fadeIn = v.x;
+                else if (field == "FadeOut")     a.fadeOut = v.x;
+                else if (field == "Loop")        a.loop = b;
+                else if (field == "IsActive")    a.isActive = b;
+                else if (field == "Spatialize")  a.spatialize = b;
+                return;
+            }
+
+            if (group == "Particle")
+            {
+                auto &particles = obj->getParticles();
+                if (idx < 0 || idx >= (int)particles.size()) return;
+                kParticle &p = particles[idx];
+                if (field == "EmissionRate")      p.emissionRate = v.x;
+                else if (field == "Lifetime")     p.lifetime = v.x;
+                else if (field == "LifetimeVar")  p.lifetimeVar = v.x;
+                else if (field == "GravityScale") p.gravityScale = v.x;
+                else if (field == "StartSpeed")   p.startSpeed = v.x;
+                else if (field == "SpeedVar")     p.speedVar = v.x;
+                else if (field == "SizeStart")    p.sizeStart = v.x;
+                else if (field == "SizeEnd")      p.sizeEnd = v.x;
+                else if (field == "MaxParticles") p.maxParticles = std::max(0, (int)(v.x + 0.5f));
+                else if (field == "Duration")     p.duration = v.x;
+                else if (field == "StartTime")    p.startTime = v.x;
+                else if (field == "EndTime")      p.endTime = v.x;
+                else if (field == "Prewarm")      p.prewarm = v.x;
+                else if (field == "StartRotation") p.startRotation = v.x;
+                else if (field == "AngularVelocity") p.angularVelocity = v.x;
+                else if (field == "IsActive")     p.isActive = b;
+                else if (field == "Looping")      p.looping = b;
+                else if (field == "StartVelocity") p.startVelocity = v;
+                else if (field == "VelocityVariance") p.velocityVariance = v;
+                else if (field == "ShapeSize")    p.shapeSize = v;
+                else if (field == "PhysicsMass")  p.physicsMass = v.x;
+                else if (field == "PhysicsDrag")  p.physicsDrag = v.x;
+                else if (field == "GroundY")      p.groundY = v.x;
+                else if (field == "Bounce")       p.bounce = v.x;
+                else if (field == "Friction")     p.friction = v.x;
+                else if (field == "MeshScale")    p.meshScale = v.x;
+                else if (field == "TrailWidth")   p.trailWidth = v.x;
+                else if (field == "TrailTime")    p.trailTime = v.x;
+                return;
+            }
+
+            if (group == "Physics" && obj->getHasPhysicsDesc())
+            {
+                kPhysicsObjectDesc &d = obj->getPhysicsDesc();
+                if (field == "Mass")               d.mass = v.x;
+                else if (field == "Friction")      d.friction = v.x;
+                else if (field == "Restitution")   d.restitution = v.x;
+                else if (field == "LinearDamping") d.linearDamping = v.x;
+                else if (field == "AngularDamping") d.angularDamping = v.x;
+                else if (field == "GravityFactor") d.gravityFactor = v.x;
+                else if (field == "ShapeRadius")   d.shape.radius = v.x;
+                else if (field == "ShapeHeight")   d.shape.height = v.x;
+                else if (field == "ShapeHalfExtents") d.shape.halfExtents = v;
+                else if (field == "OffsetPosition")   d.offsetPosition = v;
+                return;
+            }
+
+            if (group == "Character" && obj->getHasCharacterDesc())
+            {
+                kCharacterControllerDesc &d = obj->getCharacterDesc();
+                if (field == "Radius")           d.radius = v.x;
+                else if (field == "Height")      d.height = v.x;
+                else if (field == "Mass")        d.mass = v.x;
+                else if (field == "Friction")    d.friction = v.x;
+                else if (field == "GravityFactor") d.gravityFactor = v.x;
+                else if (field == "SlopeLimit")  d.slopeLimit = v.x;
+                else if (field == "StepHeight")  d.stepHeight = v.x;
+                return;
+            }
+        }
+
         void cinematicApply(float time)
         {
             // Rebuilt from scratch each sample so a changed/stopped cinematic
@@ -1000,6 +1188,11 @@ namespace kemena
 
                 kObject *obj = it->second;
                 kVec3 v = cinematicSample(track, time);
+                if (track.property == kCinematicProperty::ObjectProperty)
+                {
+                    cinematicApplyObjectProperty(obj, track.propertyPath, v);
+                    continue;
+                }
                 switch (track.property)
                 {
                     case kCinematicProperty::Position:
@@ -1038,33 +1231,35 @@ namespace kemena
                                    std::istreambuf_iterator<char>());
             };
 
+            // Absolute (or cwd-relative) path first — covers paths picked
+            // outside the project and hand-written absolute references.
             std::string text = readFile(path);
             if (!text.empty())
                 return text;
 
-            if (!g_cinematicBasePath.empty())
-            {
-                text = readFile((std::filesystem::path(g_cinematicBasePath) / path).string());
-                if (!text.empty())
-                    return text;
-            }
-
+            // Project-relative reference candidates. Cinematic references are
+            // authored either project-relative ("Assets/cinematic/Foo.cinematic")
+            // or asset-relative ("cinematic/Foo.cinematic", which is what the
+            // project asset registry reports), so try both forms against the
+            // project root and the packaged VFS.
             std::vector<std::string> rels;
+            rels.push_back(path);
             if (path.rfind("Assets/", 0) == 0)
                 rels.push_back(path.substr(7));
-            rels.push_back(path);
+            else
+                rels.push_back("Assets/" + path);
 
             for (const std::string &rel : rels)
             {
-                kString vfs = kFileSystem::readFileString(rel);
-                if (!vfs.empty())
-                    return std::string(vfs);
                 if (!g_cinematicBasePath.empty())
                 {
                     text = readFile((std::filesystem::path(g_cinematicBasePath) / rel).string());
                     if (!text.empty())
                         return text;
                 }
+                kString vfs = kFileSystem::readFileString(rel);
+                if (!vfs.empty())
+                    return std::string(vfs);
             }
             return {};
         }
@@ -1165,7 +1360,12 @@ namespace kemena
                     else if (prop == "UiOpacity") track.property = kCinematicProperty::UiOpacity;
                     else if (prop == "UiFrame")   track.property = kCinematicProperty::UiFrame;
                     else if (prop == "Event")     continue; // events live in the global list
-                    else                          track.property = kCinematicProperty::Position;
+                    else
+                    {
+                        // Unknown names are object/component variable tracks.
+                        track.property = kCinematicProperty::ObjectProperty;
+                        track.propertyPath = prop;
+                    }
 
                     if (cinematicPropertyIsUi(track.property))
                     {
