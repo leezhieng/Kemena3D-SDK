@@ -1,6 +1,7 @@
 #include "kscriptgraph.h"
 
 #include <set>
+#include <cctype>
 #include <cstdio>
 #include <algorithm>
 
@@ -118,8 +119,132 @@ namespace kemena
             case kScriptNodeType::SetCinematicSpeed:  return "Set Cinematic Speed";
             case kScriptNodeType::GetCinematicSpeed:  return "Get Cinematic Speed";
             case kScriptNodeType::SetCursor:          return "Set Cursor";
+            // --- Runtime world / game control ---------------------------------
+            case kScriptNodeType::ExitGame:             return "Exit Game";
+            case kScriptNodeType::OpenWorld:            return "Open World";
+            case kScriptNodeType::MergeWorld:           return "Merge World";
+            case kScriptNodeType::ClearWorld:           return "Clear World";
+            case kScriptNodeType::ClearScene:           return "Clear Scene";
+            case kScriptNodeType::GetWorldLoadProgress: return "Get World Load Progress";
+            case kScriptNodeType::IsWorldLoading:       return "Is World Loading";
+            case kScriptNodeType::GetScene:             return "Get Scene";
+            case kScriptNodeType::GetWorld:             return "Get World";
             default:                                return "Node";
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // UI widget variable kinds
+    //
+    // One entry per kScriptVarType::Ui* value. `kind` is the display label the
+    // editor shows under "UI" and writes into the generated "@ui" marker;
+    // `handle` is the AngelScript handle type scripts see (kUiText@, ...).
+    // -----------------------------------------------------------------------
+
+    namespace
+    {
+        struct UiKindInfo
+        {
+            kScriptVarType type;
+            const char *kind;    ///< Human-readable widget kind ("Text", "Image", ...).
+            const char *handle;  ///< AngelScript handle type (no '@').
+        };
+
+        const UiKindInfo kUiKindTable[] = {
+            { kScriptVarType::UiText,        "Text",        "kUiText"        },
+            { kScriptVarType::UiImage,       "Image",       "kUiImage"       },
+            { kScriptVarType::UiPanel,       "Panel",       "kUiPanel"       },
+            { kScriptVarType::UiButton,      "Button",      "kUiButton"      },
+            { kScriptVarType::UiSpacer,      "Spacer",      "kUiSpacer"      },
+            { kScriptVarType::UiLine,        "Line",        "kUiLine"        },
+            { kScriptVarType::UiScrollView,  "ScrollView",  "kUiScrollView"  },
+            { kScriptVarType::UiProgressBar, "ProgressBar", "kUiProgressBar" },
+            { kScriptVarType::UiToggle,      "Toggle",      "kUiToggle"      },
+            { kScriptVarType::UiSlider,      "Slider",      "kUiSlider"      },
+            { kScriptVarType::UiInputField,  "InputField",  "kUiInputField"  },
+            { kScriptVarType::UiParticle,    "Particle",    "kUiParticle"    },
+        };
+
+        kString lowerAscii(kString s)
+        {
+            for (char &c : s)
+                c = (char)std::tolower((unsigned char)c);
+            return s;
+        }
+    }
+
+    bool kScriptVarTypeIsUi(kScriptVarType type)
+    {
+        for (const auto &e : kUiKindTable)
+            if (e.type == type)
+                return true;
+        return false;
+    }
+
+    const char *kScriptVarTypeUiKindName(kScriptVarType type)
+    {
+        for (const auto &e : kUiKindTable)
+            if (e.type == type)
+                return e.kind;
+        return "";
+    }
+
+    bool kScriptUiVarTypeFromKindName(const kString &name, kScriptVarType &out)
+    {
+        const kString want = lowerAscii(name);
+        for (const auto &e : kUiKindTable)
+        {
+            if (lowerAscii(e.kind) == want)
+            {
+                out = e.type;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    const char *kScriptVarTypeUiHandleName(kScriptVarType type)
+    {
+        for (const auto &e : kUiKindTable)
+            if (e.type == type)
+                return e.handle;
+        return "";
+    }
+
+    bool kScriptUiVarTypeFromHandleName(const kString &decl, kScriptVarType &out)
+    {
+        // Accept both "kUiText" and "kUiText@" forms.
+        kString name = decl;
+        if (!name.empty() && name.back() == '@')
+            name.pop_back();
+        for (const auto &e : kUiKindTable)
+        {
+            if (name == e.handle)
+            {
+                out = e.type;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    const std::vector<kScriptVarType> &kScriptUiVarTypes()
+    {
+        static const std::vector<kScriptVarType> types = {
+            kScriptVarType::UiText,
+            kScriptVarType::UiImage,
+            kScriptVarType::UiPanel,
+            kScriptVarType::UiButton,
+            kScriptVarType::UiSpacer,
+            kScriptVarType::UiLine,
+            kScriptVarType::UiScrollView,
+            kScriptVarType::UiProgressBar,
+            kScriptVarType::UiToggle,
+            kScriptVarType::UiSlider,
+            kScriptVarType::UiInputField,
+            kScriptVarType::UiParticle,
+        };
+        return types;
     }
 
     const char *kScriptVarTypeName(kScriptVarType type)
@@ -136,12 +261,26 @@ namespace kemena
             case kScriptVarType::AudioSource: return "audio source";
             case kScriptVarType::Material:    return "material";
             case kScriptVarType::Cinematic:   return "cinematic";
+            case kScriptVarType::UiText:        return "ui text";
+            case kScriptVarType::UiImage:       return "ui image";
+            case kScriptVarType::UiPanel:       return "ui panel";
+            case kScriptVarType::UiButton:      return "ui button";
+            case kScriptVarType::UiSpacer:      return "ui spacer";
+            case kScriptVarType::UiLine:        return "ui line";
+            case kScriptVarType::UiScrollView:  return "ui scroll view";
+            case kScriptVarType::UiProgressBar: return "ui progress bar";
+            case kScriptVarType::UiToggle:      return "ui toggle";
+            case kScriptVarType::UiSlider:      return "ui slider";
+            case kScriptVarType::UiInputField:  return "ui input field";
+            case kScriptVarType::UiParticle:    return "ui particle";
             default:                          return "float";
         }
     }
 
     kScriptPinType kScriptVarTypePin(kScriptVarType type)
     {
+        if (kScriptVarTypeIsUi(type))
+            return kScriptPinType::UiWidget;
         switch (type)
         {
             case kScriptVarType::Int:       return kScriptPinType::Int;
@@ -258,6 +397,10 @@ namespace kemena
         auto defVecPin = [&](const kString &nm, float x, float y, float z) {
             for (auto &p : n.inputs)
                 if (p.name == nm) { p.defVec[0] = x; p.defVec[1] = y; p.defVec[2] = z; return; }
+        };
+        auto defStrPin = [&](const kString &nm, const kString &v) {
+            for (auto &p : n.inputs)
+                if (p.name == nm) { p.defStr = v; return; }
         };
 
         switch (type)
@@ -720,6 +863,40 @@ namespace kemena
                 out("", kScriptPinType::Exec);
                 break;
 
+            // --- Runtime world / game control --------------------------------
+            case kScriptNodeType::ExitGame:
+                in("", kScriptPinType::Exec);
+                out("", kScriptPinType::Exec);
+                break;
+
+            case kScriptNodeType::OpenWorld:
+            case kScriptNodeType::MergeWorld:
+                in("", kScriptPinType::Exec);
+                in("Path", kScriptPinType::String);
+                out("", kScriptPinType::Exec);
+                out("Progress", kScriptPinType::Float);
+                defStrPin("Path", "Assets/World.world");
+                break;
+
+            case kScriptNodeType::ClearWorld:
+            case kScriptNodeType::ClearScene:
+                in("", kScriptPinType::Exec);
+                out("", kScriptPinType::Exec);
+                break;
+
+            case kScriptNodeType::GetWorldLoadProgress:
+                out("Progress", kScriptPinType::Float);
+                break;
+
+            case kScriptNodeType::IsWorldLoading:
+                out("Loading", kScriptPinType::Bool);
+                break;
+
+            case kScriptNodeType::GetScene:
+            case kScriptNodeType::GetWorld:
+                out("Name", kScriptPinType::String);
+                break;
+
             case kScriptNodeType::Anchor:
                 in("In", kScriptPinType::Float);
                 out("Out", kScriptPinType::Float);
@@ -1120,6 +1297,9 @@ namespace kemena
         // AngelScript declaration for a graph variable type.
         kString varTypeDecl(kScriptVarType t)
         {
+            // UI widget variables map to their per-kind handle type (kUiText@ ...).
+            if (kScriptVarTypeIsUi(t))
+                return kString(kScriptVarTypeUiHandleName(t)) + "@";
             switch (t)
             {
                 case kScriptVarType::Int:         return "int";
@@ -1139,6 +1319,8 @@ namespace kemena
 
         bool varTypeIsHandle(kScriptVarType t)
         {
+            if (kScriptVarTypeIsUi(t))
+                return true;
             switch (t)
             {
                 case kScriptVarType::Object:
@@ -1253,8 +1435,9 @@ namespace kemena
                         return "kVec3(" + formatFloat(p.defVec[0]) + ", " +
                                formatFloat(p.defVec[1]) + ", " +
                                formatFloat(p.defVec[2]) + ")";
-                    case kScriptPinType::Object: return "getSelf()";
-                    default:                     return "0";
+                    case kScriptPinType::Object:   return "getSelf()";
+                    case kScriptPinType::UiWidget: return "null";
+                    default:                       return "0";
                 }
             }
 
@@ -1292,7 +1475,8 @@ namespace kemena
                 if (pin.type == kScriptPinType::Bool)
                     sep = " || ";
                 else if (pin.type == kScriptPinType::Object ||
-                         pin.type == kScriptPinType::Cinematic)
+                         pin.type == kScriptPinType::Cinematic ||
+                         pin.type == kScriptPinType::UiWidget)
                     return terms[0];
 
                 kString s;
@@ -1458,6 +1642,19 @@ namespace kemena
 
                     case kScriptNodeType::GetTag:
                         return emitNamedInput(n, "Target") + ".getTag()";
+                    // --- Runtime world / game control ------------------------
+                    case kScriptNodeType::OpenWorld:
+                    case kScriptNodeType::MergeWorld:
+                        // Output reads the per-node progress global declared in compile().
+                        return "__worldprog_" + std::to_string(n.id);
+                    case kScriptNodeType::GetWorldLoadProgress:
+                        return "getWorldLoadProgress()";
+                    case kScriptNodeType::IsWorldLoading:
+                        return "isWorldLoading()";
+                    case kScriptNodeType::GetScene:
+                        return "getScene()";
+                    case kScriptNodeType::GetWorld:
+                        return "getWorld()";
                     case kScriptNodeType::LiteralInt:
                         return std::to_string(static_cast<int>(n.valueFloat[0]));
                     case kScriptNodeType::ConcatString:
@@ -1506,7 +1703,11 @@ namespace kemena
                         {
                             if (v.name == n.valueStr && varTypeIsHandle(v.type))
                             {
-                                rhs = "cast<" + varTypeDecl(v.type) + ">(" + rhs + ")";
+                                // An unconnected handle input defaults to the bare
+                                // null literal, which already assigns to any handle
+                                // type without a cast (and can't be cast directly).
+                                if (rhs != "null")
+                                    rhs = "cast<" + varTypeDecl(v.type) + ">(" + rhs + ")";
                                 break;
                             }
                         }
@@ -1532,6 +1733,19 @@ namespace kemena
                         return "setCinematicSpeed(" + emitNamedInput(n, "Speed") + ");";
                     case kScriptNodeType::SetCursor:
                         return "setCursor(" + emitNamedInput(n, "Name") + ");";
+                    // --- Runtime world / game control ------------------------
+                    case kScriptNodeType::ExitGame:
+                        return "exitGame();";
+                    case kScriptNodeType::OpenWorld:
+                        return "__worldprog_" + std::to_string(n.id) + " = openWorld(" +
+                               emitNamedInput(n, "Path") + ");";
+                    case kScriptNodeType::MergeWorld:
+                        return "__worldprog_" + std::to_string(n.id) + " = mergeWorld(" +
+                               emitNamedInput(n, "Path") + ");";
+                    case kScriptNodeType::ClearWorld:
+                        return "clearWorld();";
+                    case kScriptNodeType::ClearScene:
+                        return "clearScene();";
                     case kScriptNodeType::SetMasterVolume:
                         return "setMasterVolume(" + emitNamedInput(n, "Volume") + ");";
                     case kScriptNodeType::SetListenerPosition:
@@ -1789,6 +2003,10 @@ namespace kemena
             // can offer the project-asset picker instead of a text field.
             if (v.type == kScriptVarType::Cinematic)
                 code += "  // @cinematic";
+            // UI widget variables are handles, but the Inspector needs the
+            // widget kind so it can offer a widget picker for the binding.
+            if (kScriptVarTypeIsUi(v.type))
+                code += kString("  // @ui ") + kScriptVarTypeUiKindName(v.type);
             code += "\n";
         }
         if (!graph.variables.empty())
@@ -1803,6 +2021,13 @@ namespace kemena
             {
                 code += "float __lerp_" + std::to_string(n.id) + " = 0.0f;\n";
                 code += "bool  __lerpinit_" + std::to_string(n.id) + " = false;\n";
+                emittedNodeState = true;
+            }
+            else if (n.type == kScriptNodeType::OpenWorld ||
+                     n.type == kScriptNodeType::MergeWorld)
+            {
+                // Last progress returned by this node's async world request.
+                code += "float __worldprog_" + std::to_string(n.id) + " = 0.0f;\n";
                 emittedNodeState = true;
             }
         }

@@ -161,6 +161,23 @@ namespace kemena
      */
     KEMENA3D_API void setCinematicPlaybackEndMode(int mode);
 
+    // --- Runtime world / game control API (logic graph + AngelScript) --------
+
+    /**
+     * @brief Requests the host to exit the running game.
+     *
+     * AngelScript's @c exitGame() sets this flag; the host (the standalone
+     * runtime or the editor's play loop) polls consumeExitGameRequest() and
+     * shuts the game down. Safe to call at any time.
+     */
+    KEMENA3D_API void requestExitGame();
+
+    /**
+     * @brief Consumes the pending exit request and resets the flag.
+     * @return true when exitGame() was called since the last consume.
+     */
+    KEMENA3D_API bool consumeExitGameRequest();
+
     /**
      * @brief Tells the player which camera is the current game camera.
      *
@@ -179,6 +196,37 @@ namespace kemena
      * packages (whose root is the Assets folder) work too.
      */
     KEMENA3D_API void setCinematicBasePath(const kString &root);
+
+    /**
+     * @brief Script-side handle to a single widget inside an in-game UI (.ui) layout.
+     *
+     * Logic-graph variables typed "UI -> Text / Image / Panel ..." compile to
+     * AngelScript handles named @c kUiText@, @c kUiImage@, @c kUiPanel@ ... All of
+     * them share this backing record: the scene object displaying the layout and
+     * the widget id inside it. The live widget is owned by the UI renderer; the
+     * handle is only the reference scripts pass around.
+     */
+    struct KEMENA3D_API kUiWidget
+    {
+        kString objectUuid;    ///< Scene object displaying the .ui layout ("" = unresolved).
+        int     widgetId = -1; ///< Widget id inside that layout.
+        int     kind     = -1; ///< UI widget variable type index (kScriptVarType), -1 = unknown.
+    };
+
+    /**
+     * @brief Returns a stable script handle for the given UI widget.
+     *
+     * Handles are cached per (objectUuid, widgetId, kind) so repeated lookups
+     * hand back the same pointer. They live for the lifetime of the process —
+     * the UI system owns the widgets themselves, so the handle never frees one.
+     *
+     * @param objectUuid Scene object displaying the .ui layout.
+     * @param widgetId   Widget id inside that layout.
+     * @param kind       UI widget variable type index (kScriptVarType) or -1.
+     * @return The cached handle pointer.
+     */
+    KEMENA3D_API kUiWidget *uiScriptWidgetHandle(const kString &objectUuid,
+                                                 int widgetId, int kind = -1);
 }
 
 #endif // KSCRIPTBINDINGS_H

@@ -43,6 +43,7 @@ namespace kemena
         Object,   ///< kObject handle.
         Int,      ///< Integer value.
         Cinematic,///< Reference to a .cinematic asset (path-carrying value).
+        UiWidget, ///< Handle to a widget inside an in-game UI (.ui) layout.
     };
 
     /**
@@ -65,6 +66,22 @@ namespace kemena
         AudioSource,     ///< kAudioSource handle.
         Material,        ///< kMaterial handle.
         Cinematic,       ///< Reference to a .cinematic asset (stored as its path).
+        // --- UI widget handles (kept last to preserve serialised ids) --------
+        // One variable type per in-game UI widget kind, so a graph variable can
+        // select "UI -> Text / Image / Panel ...". Each maps to its own
+        // AngelScript handle type (kUiText, kUiImage, kUiPanel, ...).
+        UiText,          ///< Handle to a .ui Text widget.
+        UiImage,         ///< Handle to a .ui Image widget.
+        UiPanel,         ///< Handle to a .ui Panel widget.
+        UiButton,        ///< Handle to a .ui Button widget.
+        UiSpacer,        ///< Handle to a .ui Spacer widget.
+        UiLine,          ///< Handle to a .ui Line widget.
+        UiScrollView,    ///< Handle to a .ui Scroll View widget.
+        UiProgressBar,   ///< Handle to a .ui Progress Bar widget.
+        UiToggle,        ///< Handle to a .ui Toggle widget.
+        UiSlider,        ///< Handle to a .ui Slider widget.
+        UiInputField,    ///< Handle to a .ui Input Field widget.
+        UiParticle,      ///< Handle to a .ui Particle widget.
     };
 
     /**
@@ -234,6 +251,21 @@ namespace kemena
         // --- Native OS cursor (kept last to preserve serialised ids) ----------
         SetCursor, ///< Selects the active native OS cursor by name.
 
+        // --- Runtime world / game control (kept last to preserve serialised ids)
+        // Mirrors the AngelScript host API (exitGame / openWorld / mergeWorld /
+        // clearWorld / clearScene / getScene / getWorld). OpenWorld/MergeWorld
+        // are asynchronous: their Progress output (and the load-progress getter)
+        // is a 0..1 fraction that reaches 1 when the load has finished.
+        ExitGame,             ///< Requests the host to exit the running game.
+        OpenWorld,            ///< Async load of a .world file, replacing the whole world.
+        MergeWorld,           ///< Async load of a .world file, appended as new scene(s).
+        ClearWorld,           ///< Removes every object from every scene.
+        ClearScene,           ///< Removes every object from the active scene.
+        GetWorldLoadProgress, ///< Progress of the current/last world load (0..1).
+        IsWorldLoading,       ///< True while an async world load is streaming in.
+        GetScene,             ///< Name of the active scene.
+        GetWorld,             ///< Name of the active world.
+
         Count ///< Sentinel (number of node types).
     };
 
@@ -261,6 +293,55 @@ namespace kemena
      * @return The kScriptPinType used by Get Variable / Set Variable nodes.
      */
     KEMENA3D_API kScriptPinType kScriptVarTypePin(kScriptVarType type);
+
+    /**
+     * @brief True when @p type is one of the UI widget variable types.
+     *
+     * UI variables reference a single widget inside an in-game UI (.ui) layout;
+     * they are stored as AngelScript handles (kUiText@, kUiImage@, ...).
+     */
+    KEMENA3D_API bool kScriptVarTypeIsUi(kScriptVarType type);
+
+    /**
+     * @brief Human-readable widget-kind name for a UI variable type.
+     *
+     * Returns "Text", "Image", "Panel", ... for UI types and an empty string
+     * for every non-UI type.
+     */
+    KEMENA3D_API const char *kScriptVarTypeUiKindName(kScriptVarType type);
+
+    /**
+     * @brief Maps a widget-kind name ("Text", "Image", ...) to a UI variable type.
+     * @param name Kind name (case-insensitive), e.g. as written by toJson().
+     * @param out  Receives the matching UI variable type on success.
+     * @return true when @p name matched a UI widget kind.
+     */
+    KEMENA3D_API bool kScriptUiVarTypeFromKindName(const kString &name, kScriptVarType &out);
+
+    /**
+     * @brief AngelScript handle type name for a UI variable type (no trailing '@').
+     *
+     * e.g. kScriptVarType::UiText -> "kUiText". Returns "" for non-UI types.
+     */
+    KEMENA3D_API const char *kScriptVarTypeUiHandleName(kScriptVarType type);
+
+    /**
+     * @brief Maps an AngelScript UI handle type name back to a UI variable type.
+     *
+     * Accepts names with or without the trailing '@' (e.g. "kUiText" or
+     * "kUiText@"). Used by the binding layer to route per-object UI widget
+     * handles into the matching script global.
+     *
+     * @param decl AngelScript type name to test.
+     * @param out  Receives the matching UI variable type on success.
+     * @return true when @p decl names a UI widget handle type.
+     */
+    KEMENA3D_API bool kScriptUiVarTypeFromHandleName(const kString &decl, kScriptVarType &out);
+
+    /**
+     * @brief Ordered list of the UI widget variable types (menu order).
+     */
+    KEMENA3D_API const std::vector<kScriptVarType> &kScriptUiVarTypes();
 
     /**
      * @brief A connection point on a node.
@@ -329,7 +410,7 @@ namespace kemena
         kString name;                                ///< Identifier (must be a valid AngelScript name).
         kScriptVarType type = kScriptVarType::Float; ///< Variable value type.
         float   defValue = 0.0f;                     ///< Initial float value.
-        int     defInt   = 0;                        ///< Initial int value.
+        int     defInt   = 0;                        ///< Initial int value (UI variables: default widget id, -1 = none).
         bool    defBool  = false;                    ///< Initial bool value.
         float   defVec[3] = { 0.0f, 0.0f, 0.0f };    ///< Initial Vec3 value.
         kString defStr;                              ///< Initial string value.

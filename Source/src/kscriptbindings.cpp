@@ -1,4 +1,5 @@
 #include "kscriptbindings.h"
+#include "kscriptgraph.h"
 #include "kobject.h"
 #include "kinputmanager.h"
 #include "kaudio.h"
@@ -21,9 +22,11 @@
 #include <nlohmann/json.hpp>
 
 #include <new>
+#include <memory>
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
+#include <atomic>
 #include <exception>
 #include <fstream>
 #include <string>
@@ -50,6 +53,35 @@ namespace kemena
     // kWorld at the start of every script-dispatch pass (setActiveScriptWorld),
     // same lifetime rules as g_boundManager above.
     static kWorld *g_boundWorld = nullptr;
+
+    // Stable script handles for widgets inside in-game UI layouts. AngelScript
+    // sees one handle type per widget kind (kUiText, kUiImage, ...); they all
+    // wrap a kUiWidget. Handles are cached so repeated lookups share a pointer
+    // and stay valid for the lifetime of the process.
+    static std::vector<std::unique_ptr<kUiWidget>> g_uiWidgetHandles;
+
+    kUiWidget *uiScriptWidgetHandle(const kString &objectUuid, int widgetId, int kind)
+    {
+        for (const auto &h : g_uiWidgetHandles)
+            if (h && h->objectUuid == objectUuid && h->widgetId == widgetId && h->kind == kind)
+                return h.get();
+        auto h = std::make_unique<kUiWidget>();
+        h->objectUuid = objectUuid;
+        h->widgetId   = widgetId;
+        h->kind       = kind;
+        kUiWidget *raw = h.get();
+        g_uiWidgetHandles.push_back(std::move(h));
+        return raw;
+    }
+
+    // Read-only UI widget handle accessors.
+    static int     uiWidgetGetWidgetId(kUiWidget *w)   { return w ? w->widgetId : -1; }
+    static int     uiWidgetGetKind(kUiWidget *w)       { return w ? w->kind : -1; }
+    static kString uiWidgetGetObjectUuid(kUiWidget *w) { return w ? w->objectUuid : kString(); }
+    static bool    uiWidgetIsValid(kUiWidget *w)
+    {
+        return w != nullptr && !w->objectUuid.empty() && w->widgetId >= 0;
+    }
 
     // -----------------------------------------------------------------------
     // kVec3 value type helpers
@@ -2095,6 +2127,97 @@ namespace kemena
     }
 
     // -----------------------------------------------------------------------
+    // Runtime world / game control (logic graph + AngelScript)
+    // -----------------------------------------------------------------------
+
+    /** @brief Set by exitGame(), consumed by the host loop. */
+    static std::atomic<bool> g_exitGameRequested{ false };
+
+    void requestExitGame()
+    {
+        g_exitGameRequested.store(true);
+    }
+
+    bool consumeExitGameRequest()
+    {
+        return g_exitGameRequested.exchange(false);
+    }
+
+    static void scriptExitGame()
+    {
+        requestExitGame();
+    }
+
+    // World functions resolve through the world that is currently dispatching
+    // scripts (g_boundWorld, repointed by kWorld every frame), so a preview
+    // world can never hijack the running game.
+    static float scriptOpenWorld(const kString &path)
+    {
+        if (!g_boundWorld)
+            return 0.0f;
+        g_boundWorld->openWorldAsync(path, kWorld::kWorldOpenMode::Replace);
+        return g_boundWorld->getWorldLoadProgress();
+    }
+
+    static float scriptMergeWorld(const kString &path)
+    {
+        if (!g_boundWorld)
+            return 0.0f;
+        g_boundWorld->openWorldAsync(path, kWorld::kWorldOpenMode::Merge);
+        return g_boundWorld->getWorldLoadProgress();
+    }
+
+    static float scriptGetWorldLoadProgress()
+    {
+        return g_boundWorld ? g_boundWorld->getWorldLoadProgress() : 1.0f;
+    }
+
+    static bool scriptIsWorldLoading()
+    {
+        return g_boundWorld && g_boundWorld->isWorldLoading();
+    }
+
+    static bool scriptHasWorldLoadFailed()
+    {
+        return g_boundWorld && g_boundWorld->hasWorldLoadFailed();
+    }
+
+    static kString scriptGetWorldLoadError()
+    {
+        return g_boundWorld ? g_boundWorld->getWorldLoadError() : kString();
+    }
+
+    static void scriptClearWorld()
+    {
+        if (g_boundWorld)
+            g_boundWorld->requestClearWorld();
+    }
+
+    static void scriptClearScene()
+    {
+        if (g_boundWorld)
+            g_boundWorld->requestClearScene();
+    }
+
+    static kString scriptGetScene()
+    {
+        if (!g_boundWorld)
+            return kString();
+        kScene *scene = g_boundWorld->getActiveScene();
+        return scene ? scene->getName() : kString();
+    }
+
+    static kString scriptGetWorld()
+    {
+        if (!g_boundWorld)
+            return kString();
+        // World files are named after their file stem; fall back to the UUID
+        // for worlds that were never loaded from a file.
+        return g_boundWorld->getName().empty() ? g_boundWorld->getUuid()
+                                               : g_boundWorld->getName();
+    }
+
+    // -----------------------------------------------------------------------
     // Exported control API (editor MCP + engine integrations)
     // -----------------------------------------------------------------------
 
@@ -2372,6 +2495,27 @@ namespace kemena
         r = e->RegisterObjectType("kMaterial", 0, asOBJ_REF | asOBJ_NOCOUNT);
         assert(r >= 0);
 
+        // --- UI widget handles ------------------------------------------------
+        // Logic-graph "UI -> Text / Image / Panel ..." variables compile to
+        // handles of these types. Each is an opaque, engine-owned handle that
+        // shares the kUiWidget backing record, so scripts can hold, compare and
+        // pass UI widgets around even before the UI runtime binds a real one.
+        for (kScriptVarType uit : kScriptUiVarTypes())
+        {
+            const char *uiTypeName = kScriptVarTypeUiHandleName(uit);
+            r = e->RegisterObjectType(uiTypeName, 0, asOBJ_REF | asOBJ_NOCOUNT);
+            assert(r >= 0);
+
+            r = e->RegisterObjectMethod(uiTypeName, "int getWidgetId() const",
+                                        asFUNCTION(uiWidgetGetWidgetId), asCALL_CDECL_OBJFIRST); assert(r >= 0);
+            r = e->RegisterObjectMethod(uiTypeName, "int getKind() const",
+                                        asFUNCTION(uiWidgetGetKind), asCALL_CDECL_OBJFIRST); assert(r >= 0);
+            r = e->RegisterObjectMethod(uiTypeName, "string getObjectUuid() const",
+                                        asFUNCTION(uiWidgetGetObjectUuid), asCALL_CDECL_OBJFIRST); assert(r >= 0);
+            r = e->RegisterObjectMethod(uiTypeName, "bool isValid() const",
+                                        asFUNCTION(uiWidgetIsValid), asCALL_CDECL_OBJFIRST); assert(r >= 0);
+        }
+
         r = e->RegisterObjectMethod("kAnimator", "void setSpeed(float)",
                                     asFUNCTION(animatorSetSpeed), asCALL_CDECL_OBJFIRST); assert(r >= 0);
         r = e->RegisterObjectMethod("kAnimator", "float getSpeed() const",
@@ -2480,6 +2624,29 @@ namespace kemena
         // --- Global functions ------------------------------------------------
         r = e->RegisterGlobalFunction("kObject@ getSelf()",
                                       asFUNCTION(scriptGetSelf), asCALL_CDECL); assert(r >= 0);
+        // --- World / game control (logic graph) ------------------------------
+        r = e->RegisterGlobalFunction("void exitGame()",
+                                      asFUNCTION(scriptExitGame), asCALL_CDECL); assert(r >= 0);
+        r = e->RegisterGlobalFunction("float openWorld(const string &in)",
+                                      asFUNCTION(scriptOpenWorld), asCALL_CDECL); assert(r >= 0);
+        r = e->RegisterGlobalFunction("float mergeWorld(const string &in)",
+                                      asFUNCTION(scriptMergeWorld), asCALL_CDECL); assert(r >= 0);
+        r = e->RegisterGlobalFunction("float getWorldLoadProgress()",
+                                      asFUNCTION(scriptGetWorldLoadProgress), asCALL_CDECL); assert(r >= 0);
+        r = e->RegisterGlobalFunction("bool isWorldLoading()",
+                                      asFUNCTION(scriptIsWorldLoading), asCALL_CDECL); assert(r >= 0);
+        r = e->RegisterGlobalFunction("bool hasWorldLoadFailed()",
+                                      asFUNCTION(scriptHasWorldLoadFailed), asCALL_CDECL); assert(r >= 0);
+        r = e->RegisterGlobalFunction("string getWorldLoadError()",
+                                      asFUNCTION(scriptGetWorldLoadError), asCALL_CDECL); assert(r >= 0);
+        r = e->RegisterGlobalFunction("void clearWorld()",
+                                      asFUNCTION(scriptClearWorld), asCALL_CDECL); assert(r >= 0);
+        r = e->RegisterGlobalFunction("void clearScene()",
+                                      asFUNCTION(scriptClearScene), asCALL_CDECL); assert(r >= 0);
+        r = e->RegisterGlobalFunction("string getScene()",
+                                      asFUNCTION(scriptGetScene), asCALL_CDECL); assert(r >= 0);
+        r = e->RegisterGlobalFunction("string getWorld()",
+                                      asFUNCTION(scriptGetWorld), asCALL_CDECL); assert(r >= 0);
         r = e->RegisterGlobalFunction("void destroyObject(kObject@)",
                                       asFUNCTION(scriptDestroyObject), asCALL_CDECL); assert(r >= 0);
         r = e->RegisterGlobalFunction("float getDeltaTime()",

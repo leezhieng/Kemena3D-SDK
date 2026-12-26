@@ -1,4 +1,5 @@
 #include "kscriptmanager.h"
+#include "kscriptgraph.h"
 
 namespace kemena
 {
@@ -364,6 +365,11 @@ namespace kemena
         if (!addr)
             return;
 
+        kScriptVarType uiHandleKind = kScriptVarType::Float;
+        const bool isUiHandle = kScriptUiVarTypeFromHandleName(value.typeName, uiHandleKind);
+        (void)uiHandleKind;
+        (void)isUiHandle;
+
         if (value.typeName == "int")
             *(int *)addr = value.i;
         else if (value.typeName == "float")
@@ -378,7 +384,8 @@ namespace kemena
             dst[2] = value.vec[2];
         }
         else if (value.typeName == "kObject@" || value.typeName == "kAnimator@" ||
-                 value.typeName == "kAudioSource@" || value.typeName == "kMaterial@")
+                 value.typeName == "kAudioSource@" || value.typeName == "kMaterial@" ||
+                 isUiHandle)
         {
             // Handles are raw pointers (asOBJ_REF | asOBJ_NOCOUNT): the global
             // storage slot holds a single pointer we can overwrite directly.

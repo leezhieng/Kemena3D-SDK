@@ -9,6 +9,8 @@
 #include <string>
 #include <iostream>
 #include <vector>
+#include <thread>
+#include <mutex>
 
 #include "kdatatype.h"
 #include "kassetmanager.h"
@@ -354,12 +356,160 @@ namespace kemena
          */
         bool loadFromFile(const kString &path);
 
+        // --- World identity --------------------------------------------------
+
+        /** @brief Returns the world's display name (world file stem; "" when unnamed). */
+        kString getName() const { return name; }
+
+        /** @brief Sets the world's display name. */
+        void setName(const kString &newName) { name = newName; }
+
+        /**
+         * @brief Returns the scene scripts should treat as "the current scene".
+         *
+         * The first active scene, or the first registered scene when none is
+         * active. nullptr when the world has no scenes.
+         */
+        kScene *getActiveScene();
+
+        // --- Runtime world operations (logic graph / AngelScript) ------------
+
+        /** @brief How an asynchronous world open treats the current contents. */
+        enum class kWorldOpenMode
+        {
+            Replace = 0, ///< Unload the current scenes and replace them with the file's scenes.
+            Merge,       ///< Keep the current scenes and append the file's scenes as new scenes.
+        };
+
+        /** @brief Scene-changing operations a script can queue for the next frame. */
+        enum class kWorldOp
+        {
+            None = 0,
+            OpenReplace, ///< Full world replace from a .world file.
+            OpenMerge,   ///< Append a .world file's scenes to this world.
+            ClearWorld,  ///< Remove every object from every scene (scene containers stay).
+            ClearScene,  ///< Remove every object from the active scene.
+        };
+
+        /**
+         * @brief Queues an asynchronous load of a .world file.
+         *
+         * Safe to call from a running script: the current world is not touched
+         * yet. On the next frame boundary updateWorldLoad() suspends the
+         * simulation, streams the file in (JSON parsing on a worker thread,
+         * scene/object creation budgeted per frame) and resumes the simulation.
+         * Poll getWorldLoadProgress() (0..1, 1 = finished) / isWorldLoading().
+         *
+         * @param path Path to the .world file (disk path, or VFS path when packaged).
+         * @param mode Replace or Merge.
+         * @return false when @p path is empty or an operation is already pending/running.
+         */
+        bool openWorldAsync(const kString &path, kWorldOpenMode mode);
+
+        /** @brief Queues removal of every object from every scene (scenes stay alive). */
+        void requestClearWorld();
+
+        /** @brief Queues removal of every object from the active scene. */
+        void requestClearScene();
+
+        /** @brief True while an asynchronous world load is streaming in. */
+        bool isWorldLoading() const { return worldLoadActive; }
+
+        /** @brief Progress of the current/last async load, 0..1 (1 when idle/finished). */
+        float getWorldLoadProgress() const { return worldLoadProgress; }
+
+        /** @brief True when the last async load failed (see getWorldLoadError()). */
+        bool hasWorldLoadFailed() const { return worldLoadFailed; }
+
+        /** @brief Reason for the last failed async load ("" when none). */
+        kString getWorldLoadError() const { return worldLoadError; }
+
+        /**
+         * @brief Advances queued world operations and any active async load.
+         *
+         * Called from updateScripts() every frame before lifecycle dispatch, so
+         * ordinary hosts need not call it. Hosts that drive scripts themselves
+         * (the editor's play loop) may also call it directly.
+         */
+        void updateWorldLoad();
+
+        /** @brief True while a script-queued world op is waiting to be processed. */
+        bool hasPendingWorldOp() const { return pendingOp != kWorldOp::None; }
+
+        /** @brief Returns the queued world op without consuming it. */
+        kWorldOp getPendingWorldOp() const { return pendingOp; }
+
+        /** @brief Returns the path carried by the queued op (open ops only). */
+        kString getPendingWorldOpPath() const { return pendingOpPath; }
+
+        /**
+         * @brief Consumes the queued world op so a host can handle it itself.
+         *
+         * The editor takes open/clear requests this way instead of letting the
+         * world mutate the scene graph behind the editor's back.
+         *
+         * @param outPath Receives the path for OpenReplace/OpenMerge ops.
+         * @return The consumed op (None when nothing was queued).
+         */
+        kWorldOp takePendingWorldOp(kString &outPath);
+
+        /**
+         * @brief Enables/disables automatic processing of script-queued world ops.
+         *
+         * Defaults to true: updateWorldLoad() consumes queued ops (and starts the
+         * async load) on the next frame boundary. The editor turns this off and
+         * takes the queued ops itself via takePendingWorldOp(), routing them
+         * through its own safe world/selection handling.
+         */
+        void setAutoProcessWorldOps(bool enabled) { autoProcessWorldOps = enabled; }
+
     protected:
     private:
         /// Collects every object across all active scenes into a flat list.
         std::vector<kObject *> collectAllObjects();
         /// Ensures the component's script asset is registered; returns its UUID.
         kString resolveScriptAsset(kScript &component);
+
+        // --- Async world loading / queued world-op state ---------------------
+        kString name; ///< Display name (world file stem).
+        kWorldOp pendingOp = kWorldOp::None; ///< Script-queued op awaiting a frame boundary.
+        kString  pendingOpPath;              ///< Path for queued open ops.
+        bool     autoProcessWorldOps = true; ///< False when a host (editor) handles ops itself.
+
+        bool     worldLoadActive = false;    ///< True while an async load is streaming in.
+        int      worldLoadPhase = 0;         ///< Load state machine phase (0 = idle).
+        float    worldLoadProgress = 1.0f;   ///< 0..1 (1 = idle/finished).
+        bool     worldLoadFailed = false;    ///< True when the last load failed.
+        kString  worldLoadError;             ///< Failure reason for the last load.
+        kWorldOpenMode worldLoadMode = kWorldOpenMode::Replace;
+        kString  worldLoadPath;              ///< File being loaded.
+        kString  worldLoadDataRoot;          ///< Folder assets in the file are relative to.
+
+        std::thread worldLoadParseThread;    ///< Worker thread that parses the JSON.
+        std::mutex  worldLoadParseMutex;     ///< Guards the fields below.
+        bool        worldLoadParseDone = false;
+        kString     worldLoadParseError;
+        json        worldLoadData;
+
+        std::vector<kScene *> worldLoadOldScenes; ///< Scenes removed by a Replace load.
+        size_t worldLoadOldSceneIndex = 0;
+        std::vector<kScene *> worldLoadNewScenes; ///< Scenes created by the running load.
+        size_t worldLoadSceneIndex = 0;
+        size_t worldLoadObjectIndex = 0;
+        size_t worldLoadTotalObjects = 0;
+        size_t worldLoadLoadedObjects = 0;
+        bool   worldLoadResumeScripts = false;
+        bool   worldLoadResumePhysics = false;
+        bool   worldLoadResumeParticles = false;
+
+        /// Starts the async parse of @p path for the current load mode.
+        void beginWorldLoad(const kString &path);
+        /// Suspends script/physics/particle simulation before a scene change.
+        void suspendSimulationForSceneChange();
+        /// Restarts the simulation suspended by suspendSimulationForSceneChange().
+        void resumeSimulationAfterSceneChange();
+        /// Fails the active load with @p message and resumes the simulation.
+        void failWorldLoad(const kString &message);
 
         kAssetManager *assetManager = nullptr; ///< Asset loader reference.
         kInputManager *inputManager = nullptr; ///< Named input manager (borrowed, not owned).

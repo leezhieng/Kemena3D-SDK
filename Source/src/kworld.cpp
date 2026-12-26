@@ -1,5 +1,6 @@
 #include "kworld.h"
 #include "kscriptbindings.h"
+#include "kscriptgraph.h"
 #include "kphysicsmanager.h"
 #include "kaudiomanager.h"
 #include "kmesh.h"
@@ -11,8 +12,10 @@
 
 #include <algorithm>
 #include <fstream>
+#include <sstream>
 #include <filesystem>
 #include <cstdio>
+#include <chrono>
 
 #include <glm/gtc/quaternion.hpp>
 
@@ -31,6 +34,11 @@ namespace kemena
 
     kWorld::~kWorld()
     {
+        // A background parse worker must be joined before any member it writes
+        // to is destroyed.
+        if (worldLoadParseThread.joinable())
+            worldLoadParseThread.join();
+
         // Tear down particles first: their audio clips are unloaded through the
         // audio manager, which may be owned by this world.
         if (particleManager)
@@ -436,6 +444,14 @@ namespace kemena
                         if (it != byUuid.end() && !it->second->getAudioSources().empty())
                             gv.handle = (void *)&it->second->getAudioSources()[0];
                     }
+                    else if (kScriptVarType uiType; kScriptUiVarTypeFromHandleName(binding.typeName, uiType))
+                    {
+                        // UI widget handle: valueStr holds the scene-object UUID
+                        // displaying the .ui layout, valueFloat[0] the widget id.
+                        if (!binding.valueStr.empty())
+                            gv.handle = (void *)uiScriptWidgetHandle(
+                                binding.valueStr, (int)binding.valueFloat[0], (int)uiType);
+                    }
                     // kMaterial@ is asset-side; left null unless resolved elsewhere.
 
                     scriptManager->applyGlobalVariable(inst, gv);
@@ -498,6 +514,11 @@ namespace kemena
 
     void kWorld::updateScripts(float deltaTime)
     {
+        // Pump queued world operations / async world loading first. This runs at
+        // a frame boundary (no script call stack is live), so stopping scripts,
+        // tearing the scene graph down or streaming a new world in is safe.
+        updateWorldLoad();
+
         if (!scriptsRunning || !scriptManager)
             return;
 
@@ -1567,6 +1588,510 @@ namespace kemena
         if (!cameras.empty())
             mainCamera = cameras.front();
 
+        // The file stem doubles as the world's display name (see getName()).
+        name = fs::path(path).stem().string();
+
         return true;
+    }
+
+    // -----------------------------------------------------------------------
+    // Runtime world operations (async open world / clear world / clear scene)
+    // -----------------------------------------------------------------------
+
+    kScene *kWorld::getActiveScene()
+    {
+        for (kScene *scene : scenes)
+            if (scene && scene->getActive())
+                return scene;
+        return scenes.empty() ? nullptr : scenes.front();
+    }
+
+    bool kWorld::openWorldAsync(const kString &path, kWorldOpenMode mode)
+    {
+        if (path.empty())
+            return false;
+        if (worldLoadActive || pendingOp != kWorldOp::None)
+            return false;
+
+        pendingOp         = (mode == kWorldOpenMode::Merge) ? kWorldOp::OpenMerge : kWorldOp::OpenReplace;
+        pendingOpPath     = path;
+        worldLoadFailed   = false;
+        worldLoadError.clear();
+        worldLoadProgress = 0.0f;
+        return true;
+    }
+
+    void kWorld::requestClearWorld()
+    {
+        if (worldLoadActive || pendingOp != kWorldOp::None || scenes.empty())
+            return;
+        pendingOp     = kWorldOp::ClearWorld;
+        pendingOpPath.clear();
+    }
+
+    void kWorld::requestClearScene()
+    {
+        if (worldLoadActive || pendingOp != kWorldOp::None || !getActiveScene())
+            return;
+        pendingOp     = kWorldOp::ClearScene;
+        pendingOpPath.clear();
+    }
+
+    kWorld::kWorldOp kWorld::takePendingWorldOp(kString &outPath)
+    {
+        const kWorldOp op = pendingOp;
+        outPath   = pendingOpPath;
+        pendingOp = kWorldOp::None;
+        pendingOpPath.clear();
+        return op;
+    }
+
+    namespace
+    {
+        // Deletes @p node and its whole subtree. The top-level node must already
+        // have been unlinked from its scene (see clearSceneObjects).
+        void deleteNodeTree(kObject *node)
+        {
+            if (!node)
+                return;
+            const std::vector<kObject *> kids = node->getChildren();
+            for (kObject *child : kids)
+                deleteNodeTree(child);
+            node->getChildren().clear();
+            delete node;
+        }
+
+        // Removes and deletes every top-level object of @p scene while keeping
+        // the scene (and its root node) alive.
+        void clearSceneObjects(kWorld *world, kScene *scene)
+        {
+            if (!world || !scene || !scene->getRootNode())
+                return;
+
+            kObject *root = scene->getRootNode();
+            const std::vector<kObject *> kids = root->getChildren();
+            for (kObject *child : kids)
+            {
+                if (!child)
+                    continue;
+                switch (child->getType())
+                {
+                    case NODE_TYPE_LIGHT:
+                        scene->removeLight(static_cast<kLight *>(child));
+                        break;
+                    case NODE_TYPE_MESH:
+                        scene->removeMesh(static_cast<kMesh *>(child));
+                        break;
+                    default:
+                        // Cameras are registered with the world as well.
+                        if (child->getType() == NODE_TYPE_CAMERA)
+                            world->removeCamera(static_cast<kCamera *>(child));
+                        scene->removeObject(child);
+                        break;
+                }
+                deleteNodeTree(child);
+            }
+            root->getChildren().clear();
+        }
+    }
+
+    void kWorld::suspendSimulationForSceneChange()
+    {
+        worldLoadResumeScripts   = scriptsRunning;
+        worldLoadResumePhysics   = physicsRunning;
+        worldLoadResumeParticles = particlesRunning;
+
+        if (scriptsRunning)
+            stopScripts();   // dispatches OnDestroy(), releases the instances
+        if (physicsRunning)
+            stopPhysics();
+        if (particlesRunning)
+            stopParticles();
+    }
+
+    void kWorld::resumeSimulationAfterSceneChange()
+    {
+        const bool scripts   = worldLoadResumeScripts;
+        const bool physics   = worldLoadResumePhysics;
+        const bool particles = worldLoadResumeParticles;
+        worldLoadResumeScripts = worldLoadResumePhysics = worldLoadResumeParticles = false;
+
+        if (particles)
+            startParticles();
+        if (physics)
+            startPhysics();
+        if (scripts)
+            startScripts();  // Awake() + Start() across the new object set
+    }
+
+    void kWorld::failWorldLoad(const kString &message)
+    {
+        if (worldLoadParseThread.joinable())
+            worldLoadParseThread.join();
+
+        worldLoadFailed   = true;
+        worldLoadError    = message;
+        worldLoadActive   = false;
+        worldLoadPhase    = 0;
+        worldLoadProgress = 1.0f;
+        printf("kWorld::openWorld: %s\n", message.c_str());
+
+        worldLoadData = json();
+        worldLoadOldScenes.clear();
+        worldLoadNewScenes.clear();
+        worldLoadSceneIndex = worldLoadObjectIndex = 0;
+        worldLoadTotalObjects = worldLoadLoadedObjects = 0;
+
+        // Resumes only if the simulation had already been suspended.
+        resumeSimulationAfterSceneChange();
+    }
+
+    void kWorld::beginWorldLoad(const kString &path)
+    {
+        if (!assetManager)
+        {
+            worldLoadFailed   = true;
+            worldLoadError    = "no asset manager set";
+            worldLoadProgress = 1.0f;
+            return;
+        }
+
+        if (worldLoadParseThread.joinable())
+            worldLoadParseThread.join();
+
+        worldLoadActive       = true;
+        worldLoadPhase        = 1;
+        worldLoadProgress     = 0.0f;
+        worldLoadFailed       = false;
+        worldLoadError.clear();
+        worldLoadPath         = path;
+        worldLoadData         = json();
+        worldLoadParseError.clear();
+        {
+            std::lock_guard<std::mutex> lock(worldLoadParseMutex);
+            worldLoadParseDone = false;
+        }
+        worldLoadOldScenes.clear();
+        worldLoadOldSceneIndex = 0;
+        worldLoadNewScenes.clear();
+        worldLoadSceneIndex = 0;
+        worldLoadObjectIndex = 0;
+        worldLoadTotalObjects = 0;
+        worldLoadLoadedObjects = 0;
+
+        // Read + parse the (potentially large) JSON on a worker thread. Pure
+        // CPU work, never touches the scene graph or GL; the main thread joins
+        // it in updateWorldLoad() once it reports done.
+        worldLoadParseThread = std::thread([this, path]() {
+            json data;
+            kString err;
+            try
+            {
+                kString text;
+                if (kFileSystem::isPackaged())
+                    text = kFileSystem::readFileString(path);
+                if (text.empty())
+                {
+                    std::ifstream f(path);
+                    if (f.is_open())
+                    {
+                        std::stringstream ss;
+                        ss << f.rdbuf();
+                        text = ss.str();
+                    }
+                }
+                if (text.empty())
+                    text = kFileSystem::readFileString(path);
+                if (text.empty())
+                    throw std::runtime_error("cannot open file: " + path);
+                data = json::parse(text);
+            }
+            catch (const std::exception &e)
+            {
+                err = e.what();
+            }
+            std::lock_guard<std::mutex> lock(worldLoadParseMutex);
+            worldLoadData       = std::move(data);
+            worldLoadParseError = err;
+            worldLoadParseDone  = true;
+        });
+    }
+
+    void kWorld::updateWorldLoad()
+    {
+        using Clock = std::chrono::steady_clock;
+        const Clock::time_point start = Clock::now();
+        const auto overBudget = [&start]() {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(
+                       Clock::now() - start).count() >= 8;
+        };
+
+        // --- Start a queued operation at this frame boundary -----------------
+        // Hosts that manage the scene graph themselves (the editor) disable
+        // auto-processing and take queued ops via takePendingWorldOp().
+        if (!worldLoadActive && autoProcessWorldOps && pendingOp != kWorldOp::None)
+        {
+            const kWorldOp op   = pendingOp;
+            const kString  path = pendingOpPath;
+            pendingOp     = kWorldOp::None;
+            pendingOpPath.clear();
+
+            if (op == kWorldOp::ClearWorld)
+            {
+                suspendSimulationForSceneChange();
+                for (kScene *scene : scenes)
+                    clearSceneObjects(this, scene);
+                mainCamera = cameras.empty() ? nullptr : cameras.front();
+                resumeSimulationAfterSceneChange();
+                return;
+            }
+            if (op == kWorldOp::ClearScene)
+            {
+                suspendSimulationForSceneChange();
+                clearSceneObjects(this, getActiveScene());
+                if (!cameras.empty())
+                {
+                    const bool stillRegistered =
+                        std::find(cameras.begin(), cameras.end(), mainCamera) != cameras.end();
+                    if (!stillRegistered)
+                        mainCamera = cameras.front();
+                }
+                else
+                {
+                    mainCamera = nullptr;
+                }
+                resumeSimulationAfterSceneChange();
+                return;
+            }
+
+            worldLoadMode = (op == kWorldOp::OpenMerge) ? kWorldOpenMode::Merge
+                                                        : kWorldOpenMode::Replace;
+            beginWorldLoad(path);
+            if (!worldLoadActive)
+                return;
+        }
+
+        if (!worldLoadActive)
+            return;
+
+        while (worldLoadActive)
+        {
+            switch (worldLoadPhase)
+            {
+            case 1: // Parse (worker thread) and tear the simulation down.
+            {
+                {
+                    std::lock_guard<std::mutex> lock(worldLoadParseMutex);
+                    if (!worldLoadParseDone)
+                        return;
+                }
+                if (worldLoadParseThread.joinable())
+                    worldLoadParseThread.join();
+
+                kString err;
+                {
+                    std::lock_guard<std::mutex> lock(worldLoadParseMutex);
+                    err = worldLoadParseError;
+                }
+                if (!err.empty())
+                {
+                    failWorldLoad("failed to load '" + worldLoadPath + "': " + err);
+                    return;
+                }
+                if (!worldLoadData.contains("scenes") || !worldLoadData["scenes"].is_array())
+                {
+                    failWorldLoad("failed to load '" + worldLoadPath + "': no scenes array");
+                    return;
+                }
+
+                worldLoadTotalObjects = 0;
+                for (const auto &sceneJson : worldLoadData["scenes"])
+                    if (sceneJson.contains("objects") && sceneJson["objects"].is_array())
+                        worldLoadTotalObjects += sceneJson["objects"].size();
+                worldLoadLoadedObjects = 0;
+
+                const std::filesystem::path p(worldLoadPath);
+                worldLoadDataRoot = kFileSystem::isPackaged()
+                                        ? kString()
+                                        : p.parent_path().string();
+
+                // The current simulation drives the scene graph that is about
+                // to be replaced/extended: suspend it while the load streams.
+                suspendSimulationForSceneChange();
+
+                worldLoadOldScenes.clear();
+                worldLoadOldSceneIndex = 0;
+                worldLoadNewScenes.clear();
+                worldLoadSceneIndex = 0;
+                worldLoadObjectIndex = 0;
+
+                if (worldLoadMode == kWorldOpenMode::Replace)
+                {
+                    worldLoadOldScenes = scenes; // copy: the vector is mutated below
+                    worldLoadOldSceneIndex = 0;
+                    worldLoadProgress = 0.05f;
+                    worldLoadPhase = 2;
+                }
+                else
+                {
+                    worldLoadProgress = 0.1f;
+                    worldLoadPhase = 3;
+                }
+                break;
+            }
+            case 2: // Replace: delete the previous scenes (cameras first).
+            {
+                while (!cameras.empty())
+                {
+                    kCamera *cam = cameras.back();
+                    removeCamera(cam);
+                    delete cam;
+                    if (overBudget())
+                        return;
+                }
+                while (worldLoadOldSceneIndex < worldLoadOldScenes.size())
+                {
+                    kScene *oldScene = worldLoadOldScenes[worldLoadOldSceneIndex];
+                    if (oldScene)
+                    {
+                        clearSceneObjects(this, oldScene);
+                        removeScene(oldScene);
+                        if (oldScene->getRootNode())
+                            delete oldScene->getRootNode();
+                        delete oldScene;
+                    }
+                    ++worldLoadOldSceneIndex;
+                    if (overBudget())
+                        return;
+                }
+                worldLoadOldScenes.clear();
+                worldLoadOldSceneIndex = 0;
+                worldLoadProgress = 0.1f;
+                worldLoadPhase = 3;
+                break;
+            }
+            case 3: // Create the new scenes with their per-scene settings.
+            {
+                const auto &scenesJson = worldLoadData["scenes"];
+                while (worldLoadSceneIndex < scenesJson.size())
+                {
+                    const auto &sj = scenesJson[worldLoadSceneIndex];
+                    kString sceneUuid = sj.value("uuid", "");
+                    kString sceneName = sj.value("name", "Scene");
+                    kScene *scene = createScene(sceneName, sceneUuid);
+                    scene->setActive(sj.value("active", true));
+
+                    if (sj.contains("ambient_light") && sj["ambient_light"].is_object())
+                    {
+                        const auto &al = sj["ambient_light"];
+                        scene->setAmbientLightColor(kVec3(al.value("r", 0.1f),
+                                                          al.value("g", 0.1f),
+                                                          al.value("b", 0.1f)));
+                    }
+                    scene->setShadowsEnabled(sj.value("shadows_enabled", true));
+                    scene->setShadowBias(sj.value("shadow_bias", 0.0f));
+                    scene->setShadowNormalBias(sj.value("shadow_normal_bias", 0.0003f));
+                    scene->setShadowNormalOffset(sj.value("shadow_normal_offset", 1.5f));
+                    scene->setShadowMapResolution(sj.value("shadow_map_resolution", 2048));
+                    scene->setShadowSoftness(sj.value("shadow_softness", 1.5f));
+                    scene->setSkyboxAmbientEnabled(sj.value("skybox_ambient_enabled", false));
+                    scene->setSkyboxAmbientStrength(sj.value("skybox_ambient_strength", 1.0f));
+
+                    worldLoadNewScenes.push_back(scene);
+                    ++worldLoadSceneIndex;
+                    if (overBudget())
+                        return;
+                }
+                worldLoadSceneIndex = 0;
+                worldLoadObjectIndex = 0;
+                worldLoadProgress = 0.15f;
+                worldLoadPhase = 4;
+                break;
+            }
+            case 4: // Stream objects in, budgeted per frame.
+            {
+                const auto &scenesJson = worldLoadData["scenes"];
+                const std::filesystem::path dataRoot =
+                    worldLoadDataRoot.empty() ? std::filesystem::path()
+                                              : std::filesystem::path(worldLoadDataRoot);
+                while (worldLoadSceneIndex < scenesJson.size())
+                {
+                    const auto &sj = scenesJson[worldLoadSceneIndex];
+                    kScene *target = (worldLoadSceneIndex < worldLoadNewScenes.size())
+                                         ? worldLoadNewScenes[worldLoadSceneIndex]
+                                         : nullptr;
+                    if (!target || !sj.contains("objects") || !sj["objects"].is_array())
+                    {
+                        ++worldLoadSceneIndex;
+                        worldLoadObjectIndex = 0;
+                        continue;
+                    }
+                    const auto &objects = sj["objects"];
+                    while (worldLoadObjectIndex < objects.size())
+                    {
+                        loadRuntimeObject(objects[worldLoadObjectIndex], target, this,
+                                          assetManager, dataRoot, nullptr);
+                        ++worldLoadObjectIndex;
+                        ++worldLoadLoadedObjects;
+                        if (worldLoadTotalObjects > 0)
+                            worldLoadProgress = 0.15f + 0.8f *
+                                ((float)worldLoadLoadedObjects / (float)worldLoadTotalObjects);
+                        if (overBudget())
+                            return;
+                    }
+                    ++worldLoadSceneIndex;
+                    worldLoadObjectIndex = 0;
+                }
+                worldLoadProgress = 0.95f;
+                worldLoadPhase = 5;
+                break;
+            }
+            case 5: // Finalize: camera, identity, physics layers, resume.
+            {
+                if (mainCamera == nullptr && !cameras.empty())
+                    mainCamera = cameras.front();
+
+                if (worldLoadMode == kWorldOpenMode::Replace)
+                {
+                    if (worldLoadData.contains("uuid") && worldLoadData["uuid"].is_string())
+                    {
+                        const kString loadedUuid = worldLoadData["uuid"].get<std::string>();
+                        if (!loadedUuid.empty())
+                            setUuid(loadedUuid);
+                    }
+                    name = std::filesystem::path(worldLoadPath).stem().string();
+
+                    if (worldLoadData.contains("physics_layers") &&
+                        worldLoadData["physics_layers"].is_array())
+                    {
+                        std::vector<std::string> layers;
+                        for (const auto &l : worldLoadData["physics_layers"])
+                            if (l.is_string())
+                                layers.push_back(l.get<std::string>());
+                        if (!layers.empty())
+                            setPhysicsLayers(layers);
+                    }
+                }
+
+                worldLoadData = json();
+                worldLoadOldScenes.clear();
+                worldLoadNewScenes.clear();
+                worldLoadSceneIndex = worldLoadObjectIndex = 0;
+                worldLoadTotalObjects = worldLoadLoadedObjects = 0;
+                worldLoadActive   = false;
+                worldLoadPhase    = 0;
+                worldLoadProgress = 1.0f;
+                worldLoadFailed   = false;
+                worldLoadError.clear();
+                resumeSimulationAfterSceneChange();
+                return;
+            }
+            default:
+                worldLoadActive = false;
+                worldLoadPhase = 0;
+                worldLoadProgress = 1.0f;
+                return;
+            }
+        }
     }
 }
