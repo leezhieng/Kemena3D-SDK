@@ -266,6 +266,18 @@ namespace kemena
         GetScene,             ///< Name of the active scene.
         GetWorld,             ///< Name of the active world.
 
+        // --- UI events (kept last to preserve serialised ids) -----------------
+        // Entry points that emit the matching zero-argument AngelScript
+        // function. Each one corresponds to a UI widget interaction:
+        //  - Pressed:   mouse click and touch press.
+        //  - Released:  mouse release and touch release.
+        //  - MouseOver: pointer hover (mouse only).
+        //  - Focus:     UI navigation focus (game controller only).
+        EventUiPressed,   ///< Emits the @c OnPressed function (mouse click / touch press).
+        EventUiReleased,  ///< Emits the @c OnReleased function (mouse / touch release).
+        EventUiMouseOver, ///< Emits the @c OnMouseOver function (mouse hover only).
+        EventUiFocus,     ///< Emits the @c OnFocus function (game controller focus only).
+
         Count ///< Sentinel (number of node types).
     };
 

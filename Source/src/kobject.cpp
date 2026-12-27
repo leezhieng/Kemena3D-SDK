@@ -760,6 +760,7 @@ namespace kemena
         case kNodeType::NODE_TYPE_AUDIO:   typeStr = "audio";   break;
         case kNodeType::NODE_TYPE_TERRAIN: typeStr = "terrain"; break;
         case kNodeType::NODE_TYPE_DECAL:   typeStr = "decal";   break;
+        case kNodeType::NODE_TYPE_SPLINE:  typeStr = "spline";  break;
         default:                           typeStr = "object";  break;
         }
 

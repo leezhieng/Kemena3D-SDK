@@ -8,6 +8,7 @@
 #include "kcamera.h"
 #include "kfilesystem.h"
 #include "kdecal.h"
+#include "kspline.h"
 #include "kcursor.h"
 
 #include <algorithm>
@@ -1282,6 +1283,58 @@ namespace kemena
             if (topLevel) scene->addObject(decal, uuid);
             else { decal->setUuid(uuid.empty() ? generateUuid() : uuid); decal->setParent(parent); }
             result = decal;
+        }
+        else if (type == "spline")
+        {
+            kSpline *spline = new kSpline();
+            spline->setName(name);
+            spline->setActive(active);
+            spline->setStatic(obj.value("static", false));
+
+            if (obj.contains("spline") && obj["spline"].is_object())
+            {
+                const json &sj = obj["spline"];
+                std::vector<kVec3> pts;
+                if (sj.contains("points") && sj["points"].is_array())
+                {
+                    for (const auto &pj : sj["points"])
+                    {
+                        pts.push_back(kVec3(pj.value("x", 0.0f),
+                                            pj.value("y", 0.0f),
+                                            pj.value("z", 0.0f)));
+                    }
+                }
+                spline->setPoints(pts);
+                spline->setClosedLoop(sj.value("closed", false));
+                spline->setThickness(sj.value("thickness", 0.2f));
+                spline->setSmoothness(sj.value("smoothness", 8));
+                // Toggled last so the generated mesh is built once, with every
+                // option already applied.
+                spline->setGeneratePolygon(sj.value("generate_polygon", false));
+            }
+
+            if (topLevel) scene->addObject(spline, uuid);
+            else { spline->setUuid(uuid.empty() ? generateUuid() : uuid); spline->setParent(parent); }
+
+            // The extruded polygon needs a drawable material. Prefer the
+            // spline's own material; when none was restored build a default one
+            // so the tube is visible out of the box.
+            if (am && spline->getGeneratePolygon() && spline->getMaterial() == nullptr)
+            {
+                kShader *shader = am->loadGlslFromResource("SHADER_MESH_PHONG");
+                if (shader != nullptr)
+                {
+                    kMaterial *mat = am->createMaterial(shader);
+                    if (mat != nullptr)
+                    {
+                        mat->setAmbientColor(kVec3(1.0f, 1.0f, 1.0f));
+                        mat->setDiffuseColor(kVec3(0.5f, 0.5f, 0.5f));
+                        spline->setMaterial(mat, /*setChildren*/ false);
+                        spline->syncGeneratedMaterial();
+                    }
+                }
+            }
+            result = spline;
         }
         else
         {

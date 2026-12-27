@@ -96,7 +96,8 @@ namespace kemena
         NODE_TYPE_LIGHT_PROBE_GROUP,       ///< Container for bake-able light probes.
         NODE_TYPE_LIGHT_PROBE,             ///< A single baked light probe.
         NODE_TYPE_REFLECTION_PROBE_GROUP,  ///< Container for bake-able reflection probes.
-        NODE_TYPE_REFLECTION_PROBE         ///< A single baked reflection probe.
+        NODE_TYPE_REFLECTION_PROBE,        ///< A single baked reflection probe.
+        NODE_TYPE_SPLINE                   ///< Spline path (control points + optional polygon tube).
     };
 
     /**

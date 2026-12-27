@@ -9,6 +9,7 @@
 #include "kassetmanager.h"
 #include "kworld.h"
 #include "kprefab.h"
+#include "kspline.h"
 #include "kmeshgenerator.h"
 #include "klightingprobe.h"
 #include "kscriptmanager.h"

@@ -27,6 +27,10 @@ namespace kemena
             case kScriptNodeType::EventTriggerEnter:   return "On Trigger Enter";
             case kScriptNodeType::EventTriggerStay:    return "On Trigger Stay";
             case kScriptNodeType::EventTriggerExit:    return "On Trigger Exit";
+            case kScriptNodeType::EventUiPressed:      return "On Pressed";
+            case kScriptNodeType::EventUiReleased:     return "On Released";
+            case kScriptNodeType::EventUiMouseOver:    return "On Mouse Over";
+            case kScriptNodeType::EventUiFocus:        return "On Focus";
             case kScriptNodeType::Branch:           return "Branch";
             case kScriptNodeType::Print:            return "Print";
             case kScriptNodeType::SetPosition:      return "Set Position";
@@ -424,6 +428,15 @@ namespace kemena
                 // contact/overlap (fed to the generated kObject@ other argument).
                 out("", kScriptPinType::Exec);
                 out("Other", kScriptPinType::Object);
+                break;
+
+            case kScriptNodeType::EventUiPressed:
+            case kScriptNodeType::EventUiReleased:
+            case kScriptNodeType::EventUiMouseOver:
+            case kScriptNodeType::EventUiFocus:
+                // UI events are entry points that emit the matching zero-argument
+                // callback; they carry no data pins.
+                out("", kScriptPinType::Exec);
                 break;
 
             case kScriptNodeType::Branch:
@@ -1367,6 +1380,10 @@ namespace kemena
                 case kScriptNodeType::EventTriggerEnter:   return "OnTriggerEnter";
                 case kScriptNodeType::EventTriggerStay:    return "OnTriggerStay";
                 case kScriptNodeType::EventTriggerExit:    return "OnTriggerExit";
+                case kScriptNodeType::EventUiPressed:      return "OnPressed";
+                case kScriptNodeType::EventUiReleased:     return "OnReleased";
+                case kScriptNodeType::EventUiMouseOver:    return "OnMouseOver";
+                case kScriptNodeType::EventUiFocus:        return "OnFocus";
                 default:                                    return nullptr;
             }
         }
